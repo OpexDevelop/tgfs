@@ -1,0 +1,32 @@
+{
+  "api_id": 12345678,
+  "api_hash": "YOUR_API_HASH",
+  "bot_tokens": [
+    "YOUR_BOT_TOKEN_1",
+    "YOUR_BOT_TOKEN_2"
+  ],
+  "chat_id": -1001234567890,
+  "listen_addr": "127.0.0.1:8090",
+  "tls_cert": "",
+  "tls_key": "",
+  "webdav_user": "admin",
+  "webdav_pass": "change-me",
+  "sftp_listen": "127.0.0.1:2222",
+  "sftp_user": "admin",
+  "sftp_pass": "change-me",
+  "encryption_key": "",
+  "encryption_key_file": "",
+  "data_dir": "./data",
+  "upload_threads": 4,
+  "read_cache_mb": 32,
+  "read_only": false,
+  "sync_meta_to_tg": true,
+  "meta_sync_interval_min": 5,
+  "batch_enabled": true,
+  "batch_sync_commit": false,
+  "batch_max_file_mb": 16,
+  "batch_max_size_mb": 256,
+  "batch_idle_sec": 8,
+  "batch_gc_ratio": 0.85,
+  "batch_gc_min_dead_mb": 32
+}

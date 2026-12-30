@@ -1,0 +1,6 @@
+session.json
+metadata.json
+cache/
+*.exe
+tgwebdav
+.env
