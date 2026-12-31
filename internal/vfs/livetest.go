@@ -207,6 +207,8 @@ func (f *FS) checkTrailer(path string) error {
 	msgID, stored := node.Parts[0].MessageID, node.Parts[0].Size
 	totalSize := stored + UnifiedTrailerSlotSize
 	if bm, exists := f.meta.Batches[msgID]; exists && bm.TotalSize > 0 {
+		// Both multi-file batches (compact trailer) and unified single-file streams
+		// (fixed 16 KiB trailer slot) record the exact Telegram document size in BatchMeta.
 		totalSize = bm.TotalSize
 	}
 	f.mu.RUnlock()
@@ -224,7 +226,6 @@ func (f *FS) checkTrailer(path string) error {
 	}
 	return fmt.Errorf("path %s not found in trailer: %+v", path, tr.Files)
 }
-
 
 // lookupTrashEntry returns the name under which path currently sits in the recycle bin.
 func (f *FS) lookupTrashEntry(path string) (string, bool) {

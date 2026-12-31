@@ -81,6 +81,9 @@ type Options struct {
 	// DedupEnabled reuses Telegram parts of an identical (same SHA256, size and
 	// encryption state) existing file instead of uploading again.
 	DedupEnabled bool
+	// ZstdEnabled compresses compressible batched files with zstd before encryption,
+	// automatically skipping media/archives or payloads that save less than 10%.
+	ZstdEnabled bool
 	// Argon2 holds the key-derivation cost used for new encrypted files (zero fields
 	// mean the defaults: 32 MiB / 2 passes / 2 threads). Parameters are stored inside
 	// every file, so changing them never breaks existing data.
@@ -117,9 +120,11 @@ type FSStats struct {
 type Node struct {
 	Name           string                 `json:"name"`
 	IsDir          bool                   `json:"is_dir"`
-	Size           int64                  `json:"size"`     // Plaintext size exposed to WebDAV clients.
-	EncSize        int64                  `json:"enc_size"` // Stored Telegram size (differs when encrypted).
+	Size           int64                  `json:"size"`                      // Uncompressed plaintext size exposed to WebDAV/SFTP clients.
+	EncSize        int64                  `json:"enc_size"`                  // Stored Telegram size (differs when compressed and/or encrypted).
 	Encrypted      bool                   `json:"encrypted"`
+	Compressed     bool                   `json:"compressed,omitempty"`      // True when stored payload is zstd-compressed before optional encryption.
+	CompressedSize int64                  `json:"compressed_size,omitempty"` // Zstd-compressed size before encryption (0 when uncompressed).
 	SHA256         string                 `json:"sha256,omitempty"`
 	ModTime        time.Time              `json:"mod_time"`
 	Parts          []tgstore.UploadedPart `json:"parts,omitempty"`
@@ -178,8 +183,9 @@ type activeBatch struct {
 // FS implements golang.org/x/net/webdav.FileSystem backed by Telegram messages.
 type FS struct {
 	mu       sync.RWMutex
-	meta     Metadata
-	metaPath string
+	meta            Metadata
+	metaPath        string
+	vaultHeaderPath string
 	opts     Options
 	store    *tgstore.Store
 	// cipher is non-nil when encryption is enabled (key derivation happens once here).
@@ -254,15 +260,35 @@ func New(store *tgstore.Store, dataDir string, opts Options) (*FS, error) {
 	}
 
 	f := &FS{
-		metaPath:       filepath.Join(dataDir, "metadata.json"),
-		opts:           opts,
-		store:          store,
-		cipher:         ciph,
-		batchUploadSem: make(chan struct{}, 4),
-		readerCount:    make(map[int]int),
-		pendingDeletes: make(map[int]bool),
-		gcQueued:       make(map[int]bool),
-		gcQueue:        make(chan int, 256),
+		metaPath:        filepath.Join(dataDir, "metadata.json"),
+		vaultHeaderPath: filepath.Join(dataDir, "vault.header"),
+		opts:            opts,
+		store:           store,
+		cipher:          ciph,
+		batchUploadSem:  make(chan struct{}, 4),
+		readerCount:     make(map[int]int),
+		pendingDeletes:  make(map[int]bool),
+		gcQueued:        make(map[int]bool),
+		gcQueue:         make(chan int, 256),
+	}
+
+	// If vault.header exists locally, unlock the master key before loading metadata
+	// (enables -recover without metadata.json and avoids redundant Argon2id derivations).
+	if ciph != nil {
+		if rawHdr, rerr := os.ReadFile(f.vaultHeaderPath); rerr == nil {
+			if hdr := strings.TrimSpace(string(rawHdr)); hdr != "" {
+				persist, aerr := ciph.AdoptWrap(hdr)
+				if aerr != nil {
+					if errors.Is(aerr, tgcrypto.ErrAuthFailed) {
+						return nil, fmt.Errorf("%w\n  vault.header was created with another encryption key: use the original encryption_key / encryption_key_file", aerr)
+					}
+					return nil, aerr
+				}
+				if persist != "" {
+					_ = f.writeVaultHeader(persist)
+				}
+			}
+		}
 	}
 
 	if err := f.load(); err != nil {
@@ -289,12 +315,75 @@ func New(store *tgstore.Store, dataDir string, opts Options) (*FS, error) {
 		} else {
 			f.meta.KeyWrap = ciph.WrapHeader()
 		}
+		_ = f.writeVaultHeader(f.meta.KeyWrap)
 	}
 	return f, nil
 }
 
 // Cipher exposes the encryption context (nil when encryption is disabled).
 func (f *FS) Cipher() *tgcrypto.Cipher { return f.cipher }
+
+func (f *FS) writeVaultHeader(b64 string) error {
+	if b64 == "" || f.vaultHeaderPath == "" {
+		return nil
+	}
+	tmp := f.vaultHeaderPath + ".tmp"
+	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := file.WriteString(b64 + "\n"); err != nil {
+		_ = file.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, f.vaultHeaderPath)
+}
+
+// ChangePassphrase re-wraps the existing master key under newPassphrase without re-uploading
+// any TGWDENC5 data files. It atomically updates vault.header, re-encrypts local metadata.json,
+// and pushes a fresh metadata snapshot to Telegram when sync_meta_to_tg is enabled.
+func (f *FS) ChangePassphrase(ctx context.Context, newPassphrase string) error {
+	if f.cipher == nil {
+		return fmt.Errorf("encryption is not enabled; set encryption_key or encryption_key_file first")
+	}
+	if newPassphrase == "" {
+		return fmt.Errorf("new passphrase is empty")
+	}
+
+	f.mu.Lock()
+	newWrap, err := f.cipher.ChangePassphrase(newPassphrase, f.opts.Argon2)
+	if err != nil {
+		f.mu.Unlock()
+		return err
+	}
+	f.meta.KeyWrap = newWrap
+	if err := f.writeVaultHeader(newWrap); err != nil {
+		f.mu.Unlock()
+		return fmt.Errorf("write vault.header: %w", err)
+	}
+	if err := f.saveLocked(true); err != nil {
+		f.mu.Unlock()
+		return fmt.Errorf("save metadata: %w", err)
+	}
+	f.mu.Unlock()
+
+	if f.opts.SyncMetaToTG && f.store != nil {
+		if err := f.BackupMetadataToTG(ctx, true); err != nil {
+			return fmt.Errorf("sync rotated metadata to Telegram: %w", err)
+		}
+	}
+	return nil
+}
 
 // StartGCWorker runs the single background compaction worker until ctx is canceled.
 func (f *FS) StartGCWorker(ctx context.Context) {
@@ -477,11 +566,7 @@ func encodeMetadataSnapshot(m Metadata, ciph *tgcrypto.Cipher) ([]byte, error) {
 	if ciph == nil {
 		return gzBuf.Bytes(), nil
 	}
-	var encBuf bytes.Buffer
-	if _, _, err := ciph.EncryptStream(&encBuf, bytes.NewReader(gzBuf.Bytes())); err != nil {
-		return nil, err
-	}
-	return encBuf.Bytes(), nil
+	return ciph.EncryptSelfContainedBytes(gzBuf.Bytes())
 }
 
 // decodeMetadataSnapshot transparently handles encrypted, gzipped, or legacy plain JSON snapshots.
@@ -579,6 +664,7 @@ func (f *FS) RestoreFromTG(ctx context.Context) error {
 			if persist, aerr := f.cipher.AdoptWrap(m.KeyWrap); aerr == nil && persist != "" {
 				m.KeyWrap = persist
 			}
+			_ = f.writeVaultHeader(m.KeyWrap)
 		}
 
 		f.mu.Lock()
@@ -710,9 +796,11 @@ func applyTrailerEntry(root *Node, msgID int, e BatchTrailerEntry) error {
 	cur.Children[base] = &Node{
 		Name:      base,
 		IsDir:     false,
-		Size:      e.PlainSize,
-		EncSize:   e.Size,
-		Encrypted: e.Encrypted,
+		Size:           e.PlainSize,
+		EncSize:        e.Size,
+		Encrypted:      e.Encrypted,
+		Compressed:     e.Compressed,
+		CompressedSize: e.CompressedSize,
 		SHA256:    e.SHA256,
 		ModTime:   time.Unix(e.ModTime, 0).UTC(),
 		Parts:     []tgstore.UploadedPart{{MessageID: msgID, Offset: e.Offset, Size: e.Size}},
@@ -763,7 +851,7 @@ func (f *FS) saveLocked(markDirty bool) error {
 		return err
 	}
 	if f.cipher != nil && f.opts.EncryptLocalMetadata {
-		if data, err = f.cipher.EncryptBytes(data); err != nil {
+		if data, err = f.cipher.EncryptSelfContainedBytes(data); err != nil {
 			return fmt.Errorf("encrypt metadata: %w", err)
 		}
 	}
@@ -1172,9 +1260,11 @@ type liveBatchRef struct {
 	offset    int64
 	size      int64
 	plainSize int64
-	sha256    string
-	encrypted bool
-	mtime     time.Time
+	sha256         string
+	encrypted      bool
+	compressed     bool
+	compressedSize int64
+	mtime          time.Time
 }
 
 func findLiveNodesInBatch(n *Node, curPath string, msgID int, out *[]liveBatchRef) {
@@ -1185,9 +1275,11 @@ func findLiveNodesInBatch(n *Node, curPath string, msgID int, out *[]liveBatchRe
 				offset:    n.Parts[0].Offset,
 				size:      n.Parts[0].Size,
 				plainSize: n.Size,
-				sha256:    n.SHA256,
-				encrypted: n.Encrypted,
-				mtime:     n.ModTime,
+				sha256:         n.SHA256,
+				encrypted:      n.Encrypted,
+				compressed:     n.Compressed,
+				compressedSize: n.CompressedSize,
+				mtime:          n.ModTime,
 			})
 		}
 		return
@@ -1258,6 +1350,7 @@ func (f *FS) compactBatch(ctx context.Context, oldMsgID int) error {
 			trailerEntries = append(trailerEntries, BatchTrailerEntry{
 				Path: ref.fullPath, Offset: dest.offset, Size: dest.size,
 				PlainSize: ref.plainSize, Encrypted: ref.encrypted,
+				Compressed: ref.compressed, CompressedSize: ref.compressedSize,
 				SHA256: ref.sha256, ModTime: ref.mtime.Unix(),
 			})
 			continue
@@ -1287,6 +1380,7 @@ func (f *FS) compactBatch(ctx context.Context, oldMsgID int) error {
 		trailerEntries = append(trailerEntries, BatchTrailerEntry{
 			Path: ref.fullPath, Offset: newOff, Size: copied,
 			PlainSize: ref.plainSize, Encrypted: ref.encrypted,
+			Compressed: ref.compressed, CompressedSize: ref.compressedSize,
 			SHA256: ref.sha256, ModTime: ref.mtime.Unix(),
 		})
 	}
@@ -1527,9 +1621,11 @@ func (f *FS) flushBatch(b *activeBatch) error {
 				Path:      pf.path,
 				Offset:    pf.offset,
 				Size:      pf.size,
-				PlainSize: node.Size,
-				Encrypted: node.Encrypted,
-				SHA256:    node.SHA256,
+				PlainSize:      node.Size,
+				Encrypted:      node.Encrypted,
+				Compressed:     node.Compressed,
+				CompressedSize: node.CompressedSize,
+				SHA256:         node.SHA256,
 				ModTime:   node.ModTime.Unix(),
 			})
 		}
@@ -1652,9 +1748,11 @@ func (f *FS) dedupCloneLocked(clean, sha string, size int64, encrypted bool, src
 	parent.Children[base] = &Node{
 		Name:      base,
 		IsDir:     false,
-		Size:      size,
-		EncSize:   src.EncSize,
-		Encrypted: src.Encrypted,
+		Size:           size,
+		EncSize:        src.EncSize,
+		Encrypted:      src.Encrypted,
+		Compressed:     src.Compressed,
+		CompressedSize: src.CompressedSize,
 		SHA256:    sha,
 		ModTime:   mtime,
 		Parts:     append([]tgstore.UploadedPart(nil), src.Parts...),
@@ -2159,6 +2257,15 @@ func (w *batchWriteFile) Close() error {
 	}
 
 	payload := w.buf.Bytes()
+	compressed := false
+	var compressedSize int64
+	if w.fs.opts.ZstdEnabled {
+		if comp, ok := maybeCompressZstd(w.name, payload); ok {
+			payload = comp
+			compressed = true
+			compressedSize = int64(len(comp))
+		}
+	}
 	if encrypted {
 		var encBuf bytes.Buffer
 		if _, _, err := w.fs.cipher.EncryptStream(&encBuf, bytes.NewReader(payload)); err != nil {
@@ -2214,6 +2321,8 @@ func (w *batchWriteFile) Close() error {
 			Size:           w.written,
 			EncSize:        storedSize,
 			Encrypted:      encrypted,
+			Compressed:     compressed,
+			CompressedSize: compressedSize,
 			SHA256:         sumHex,
 			ModTime:        now,
 			PendingBatchID: b.id,
@@ -2575,6 +2684,44 @@ type readFile struct {
 	cachedIdx   int64
 	cachedPlain []byte
 	hasCached   bool
+
+	decompOnce sync.Once
+	decompErr  error
+	decompBuf  []byte
+}
+
+func (r *readFile) ensureDecompressed() error {
+	r.decompOnce.Do(func() {
+		storedLen := r.node.EncSize
+		if storedLen <= 0 {
+			for _, p := range r.node.Parts {
+				storedLen += p.Size
+			}
+		}
+		raw, err := r.readRaw(0, storedLen)
+		if err != nil {
+			r.decompErr = err
+			return
+		}
+		if r.node.Encrypted {
+			if r.fs.cipher == nil {
+				r.decompErr = fmt.Errorf("file %s is encrypted, set encryption_key to read it", r.node.Name)
+				return
+			}
+			raw, err = r.fs.cipher.DecryptBytes(raw)
+			if err != nil {
+				r.decompErr = err
+				return
+			}
+		}
+		plain, err := decompressZstd(raw)
+		if err != nil {
+			r.decompErr = fmt.Errorf("decompress zstd %s: %w", r.node.Name, err)
+			return
+		}
+		r.decompBuf = plain
+	})
+	return r.decompErr
 }
 
 func (r *readFile) Close() error {
@@ -2715,6 +2862,20 @@ func (r *readFile) ReadAt(p []byte, off int64) (n int, err error) {
 		end = off + int64(len(p))
 	}
 
+	if r.node.Compressed {
+		if err := r.ensureDecompressed(); err != nil {
+			return 0, err
+		}
+		if off >= int64(len(r.decompBuf)) {
+			return 0, io.EOF
+		}
+		n = copy(p, r.decompBuf[off:])
+		if n < len(p) && off+int64(n) >= int64(len(r.decompBuf)) {
+			return n, io.EOF
+		}
+		return n, nil
+	}
+
 	if !r.node.Encrypted {
 		data, rerr := r.readRaw(off, end-off)
 		n = copy(p, data)
@@ -2760,6 +2921,18 @@ func (r *readFile) Read(p []byte) (int, error) {
 	}
 	if len(p) == 0 {
 		return 0, nil
+	}
+
+	if r.node.Compressed {
+		if err := r.ensureDecompressed(); err != nil {
+			return 0, err
+		}
+		if r.pos >= int64(len(r.decompBuf)) {
+			return 0, io.EOF
+		}
+		n := copy(p, r.decompBuf[r.pos:])
+		r.pos += int64(n)
+		return n, nil
 	}
 
 	if !r.node.Encrypted {

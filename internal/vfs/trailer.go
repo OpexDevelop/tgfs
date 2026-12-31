@@ -38,8 +38,10 @@ type BatchTrailerEntry struct {
 	Path      string `json:"path"`
 	Offset    int64  `json:"offset"`
 	Size      int64  `json:"size"`
-	PlainSize int64  `json:"plain_size"`
-	Encrypted bool   `json:"encrypted"`
+	PlainSize      int64  `json:"plain_size"`
+	Encrypted      bool   `json:"encrypted"`
+	Compressed     bool   `json:"compressed,omitempty"`
+	CompressedSize int64  `json:"compressed_size,omitempty"`
 	SHA256    string `json:"sha256,omitempty"`
 	ModTime   int64  `json:"mod_time_unix"`
 }

@@ -42,6 +42,8 @@ type Config struct {
 	BatchGCMinDeadMB    int      `json:"batch_gc_min_dead_mb"`
 	BatchGCMode         string   `json:"batch_gc_mode,omitempty"`
 	DedupEnabled        bool     `json:"dedup_enabled"`
+	// ZstdEnabled enables smart zstd compression for batched files (skips media/archives and auto-falls back if savings < 10%).
+	ZstdEnabled         bool     `json:"zstd_enabled"`
 	// Argon2id cost for the encryption key wrap (stored inside every encrypted file).
 	Argon2MemoryMB int `json:"argon2_memory_mb"`
 	Argon2Time     int `json:"argon2_time"`
@@ -74,6 +76,7 @@ func Default() Config {
 		BatchGCMinDeadMB:     32,
 		BatchGCMode:          "compact",
 		DedupEnabled:         true,
+		ZstdEnabled:          true,
 		Argon2MemoryMB:       32,
 		Argon2Time:           2,
 		Argon2Threads:        2,
@@ -178,6 +181,9 @@ func (c *Config) ApplyEnv() {
 	}
 	if v := os.Getenv("DEDUP_ENABLED"); v != "" {
 		c.DedupEnabled = strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
+	}
+	if v := os.Getenv("ZSTD_ENABLED"); v != "" {
+		c.ZstdEnabled = strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
 	}
 	if v := os.Getenv("BATCH_GC_MODE"); v != "" {
 		c.BatchGCMode = strings.TrimSpace(v)

@@ -4,6 +4,7 @@ go 1.27.5
 
 require (
 	github.com/gotd/td v0.180.0
+	github.com/klauspost/compress v1.21.0
 	github.com/pkg/sftp v1.13.13
 	golang.org/x/crypto v0.61.0
 	golang.org/x/net v0.65.0
@@ -25,7 +26,6 @@ require (
 	github.com/gotd/ige v0.3.0 // indirect
 	github.com/gotd/log v0.1.0 // indirect
 	github.com/gotd/neo v0.1.5 // indirect
-	github.com/klauspost/compress v1.19.2 // indirect
 	github.com/kr/fs v0.1.0 // indirect
 	github.com/mattn/go-colorable v0.1.15 // indirect
 	github.com/mattn/go-isatty v0.0.22 // indirect

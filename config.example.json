@@ -31,6 +31,7 @@
   "batch_gc_min_dead_mb": 32,
   "batch_gc_mode": "compact",
   "dedup_enabled": true,
+  "zstd_enabled": true,
   "argon2_memory_mb": 32,
   "argon2_time": 2,
   "argon2_threads": 2,

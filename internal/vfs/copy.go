@@ -14,9 +14,11 @@ func cloneNodeLocked(src *Node, newName string, recursive bool) *Node {
 	cp := &Node{
 		Name:      newName,
 		IsDir:     src.IsDir,
-		Size:      src.Size,
-		EncSize:   src.EncSize,
-		Encrypted: src.Encrypted,
+		Size:           src.Size,
+		EncSize:        src.EncSize,
+		Encrypted:      src.Encrypted,
+		Compressed:     src.Compressed,
+		CompressedSize: src.CompressedSize,
 		SHA256:    src.SHA256,
 		ModTime:   time.Now().UTC(),
 	}

@@ -21,12 +21,12 @@ func TestCipherV4RoundTripAndRandomAccess(t *testing.T) {
 		plain[i] = byte(i * 7)
 	}
 	var buf bytes.Buffer
-	pSize, eSize, err := c.EncryptStream(&buf, bytes.NewReader(plain))
+	pSize, eSize, err := c.EncryptStreamV4(&buf, bytes.NewReader(plain))
 	if err != nil {
 		t.Fatalf("EncryptStream: %v", err)
 	}
-	if pSize != int64(len(plain)) || eSize != c.EncryptedSize(pSize) || int64(buf.Len()) != eSize {
-		t.Fatalf("sizes: plain=%d enc=%d len=%d want=%d", pSize, eSize, buf.Len(), c.EncryptedSize(pSize))
+	if pSize != int64(len(plain)) || eSize != encryptedSizeFor(pSize, HeaderSizeV4) || int64(buf.Len()) != eSize {
+		t.Fatalf("sizes: plain=%d enc=%d len=%d want=%d", pSize, eSize, buf.Len(), encryptedSizeFor(pSize, HeaderSizeV4))
 	}
 	enc := buf.Bytes()
 	if string(enc[:8]) != MagicV4 {
@@ -65,11 +65,11 @@ func TestCipherV4RoundTripAndRandomAccess(t *testing.T) {
 
 func TestCipherSharesWrapAndKeepsFilesSelfContained(t *testing.T) {
 	c := mustCipher(t, "pass", Params{})
-	a, err := c.EncryptBytes([]byte("file one"))
+	a, err := c.EncryptSelfContainedBytes([]byte("file one"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := c.EncryptBytes([]byte("file two"))
+	b, err := c.EncryptSelfContainedBytes([]byte("file two"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestCipherSharesWrapAndKeepsFilesSelfContained(t *testing.T) {
 
 func TestCipherAdoptWrapWrongPassphraseAndParamChange(t *testing.T) {
 	c := mustCipher(t, "right", Params{})
-	file, err := c.EncryptBytes([]byte("payload"))
+	file, err := c.EncryptSelfContainedBytes([]byte("payload"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +130,7 @@ func TestCipherAdoptWrapWrongPassphraseAndParamChange(t *testing.T) {
 	if err != nil || persist == "" {
 		t.Fatalf("AdoptWrap with new params: persist=%q err=%v", persist, err)
 	}
-	fresh, err := upgraded.EncryptBytes([]byte("after upgrade"))
+	fresh, err := upgraded.EncryptSelfContainedBytes([]byte("after upgrade"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,5 +176,70 @@ func TestParamsNormalized(t *testing.T) {
 	got = Params{Time: 1000, MemKB: 1, Threads: 200}.Normalized()
 	if got.Time != maxArgon2Time || got.MemKB != minArgon2MemKB || got.Threads != maxArgon2Thr {
 		t.Fatalf("params must be clamped: %+v", got)
+	}
+}
+
+func TestCipherV5AndInstantPassphraseRotation(t *testing.T) {
+	c := mustCipher(t, "old-secret-pass", Params{Time: 1, MemKB: 8 * 1024, Threads: 1})
+
+	// Encrypt multi-chunk file in v5 format.
+	plain := make([]byte, PlainChunkSize+4321)
+	for i := range plain {
+		plain[i] = byte((i*13 + 7) & 0xff)
+	}
+	var buf bytes.Buffer
+	pSize, eSize, err := c.EncryptStream(&buf, bytes.NewReader(plain))
+	if err != nil {
+		t.Fatalf("EncryptStream v5: %v", err)
+	}
+	if pSize != int64(len(plain)) || eSize != c.EncryptedSize(pSize) || int64(buf.Len()) != eSize {
+		t.Fatalf("v5 sizes mismatch: plain=%d enc=%d buf=%d want=%d", pSize, eSize, buf.Len(), c.EncryptedSize(pSize))
+	}
+	encV5 := buf.Bytes()
+	if string(encV5[:8]) != MagicV5 {
+		t.Fatalf("expected TGWDENC5 header, got %q", encV5[:8])
+	}
+	hi, err := ParseHeader(encV5[:HeaderSizeV5])
+	if err != nil || hi.Version != 5 || hi.HeaderSize != HeaderSizeV5 || len(hi.FileSalt) != SaltSize {
+		t.Fatalf("unexpected v5 header: %+v err=%v", hi, err)
+	}
+
+	// Rotate passphrase without touching encV5 bytes!
+	newWrap, err := c.ChangePassphrase("brand-new-passphrase", Params{Time: 1, MemKB: 8 * 1024, Threads: 1})
+	if err != nil || newWrap == "" {
+		t.Fatalf("ChangePassphrase: wrap=%q err=%v", newWrap, err)
+	}
+
+	// Old passphrase can no longer open the new wrap header.
+	oldCiph := mustCipher(t, "old-secret-pass", Params{Time: 1, MemKB: 8 * 1024, Threads: 1})
+	if _, err := oldCiph.AdoptWrap(newWrap); err == nil {
+		t.Fatalf("expected old passphrase to fail adopting rotated wrap header")
+	}
+
+	// Fresh process with ONLY the new passphrase + newWrap decrypts the old TGWDENC5 file!
+	newCiph := mustCipher(t, "brand-new-passphrase", Params{Time: 1, MemKB: 8 * 1024, Threads: 1})
+	if _, err := newCiph.AdoptWrap(newWrap); err != nil {
+		t.Fatalf("AdoptWrap with new passphrase: %v", err)
+	}
+	got, err := newCiph.DecryptBytes(encV5)
+	if err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("decrypt old TGWDENC5 file after rotation failed: err=%v len=%d", err, len(got))
+	}
+
+	// Random access to chunk 1 after rotation.
+	aead, hi2, err := newCiph.FileAEAD(encV5)
+	if err != nil {
+		t.Fatalf("FileAEAD v5: %v", err)
+	}
+	off, length, plainLen := ChunkRangeFor(1, pSize, HeaderSizeV5)
+	chunk, err := DecryptChunkWithAEAD(aead, hi2.Version, 1, encV5[off:off+length])
+	if err != nil || int64(len(chunk)) != plainLen || !bytes.Equal(chunk, plain[PlainChunkSize:]) {
+		t.Fatalf("v5 random-access chunk mismatch: err=%v len=%d", err, len(chunk))
+	}
+
+	// Tampering detection on v5.
+	encV5[HeaderSizeV5+50] ^= 0x80
+	if _, err := newCiph.DecryptBytes(encV5); err == nil {
+		t.Fatalf("expected auth error on tampered v5 ciphertext")
 	}
 }

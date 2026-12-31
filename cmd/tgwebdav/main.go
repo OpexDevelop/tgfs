@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -41,6 +42,10 @@ func main() {
 	trash := flag.String("trash", "", "enable/disable the recycle bin (true/false, default from config)")
 	livetest := flag.Bool("livetest", false, "run an end-to-end self-test against the configured Telegram channel and exit")
 	forceNewKey := flag.Bool("force-new-key", false, "start with an empty filesystem even if the channel metadata is encrypted with another key (old encrypted files stay unreadable)")
+	zstdFlag := flag.String("zstd", "", "enable/disable smart zstd compression for batched files (true/false, default from config)")
+	changePass := flag.Bool("change-passphrase", false, "instantly rotate the encryption passphrase (re-wraps master key without re-uploading files) and exit")
+	newPass := flag.String("new-passphrase", "", "new encryption passphrase for -change-passphrase (or set NEW_ENCRYPTION_KEY)")
+	newKeyFile := flag.String("new-key-file", "", "path to file containing the new encryption key for -change-passphrase (or set NEW_ENCRYPTION_KEY_FILE)")
 	flag.Parse()
 
 	cfg := config.Default()
@@ -104,6 +109,12 @@ func main() {
 	if *trash == "false" || *trash == "0" || *trash == "no" {
 		cfg.TrashEnabled = false
 	}
+	if *zstdFlag == "true" || *zstdFlag == "1" || *zstdFlag == "yes" {
+		cfg.ZstdEnabled = true
+	}
+	if *zstdFlag == "false" || *zstdFlag == "0" || *zstdFlag == "no" {
+		cfg.ZstdEnabled = false
+	}
 
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("invalid config: %v", err)
@@ -155,6 +166,7 @@ func main() {
 		BatchGCMinDeadMB:     cfg.BatchGCMinDeadMB,
 		BatchGCMode:          cfg.BatchGCMode,
 		DedupEnabled:         cfg.DedupEnabled,
+		ZstdEnabled:          cfg.ZstdEnabled,
 		Argon2:               cfg.Argon2Params(),
 		EncryptLocalMetadata: cfg.EncryptLocalMetadata,
 		TrashEnabled:         cfg.TrashEnabled,
@@ -164,6 +176,46 @@ func main() {
 	})
 	if err != nil {
 		log.Fatalf("init vfs: %v", err)
+	}
+
+	if *changePass {
+		np := *newPass
+		if np == "" {
+			np = os.Getenv("NEW_ENCRYPTION_KEY")
+		}
+		nkf := *newKeyFile
+		if nkf == "" {
+			nkf = os.Getenv("NEW_ENCRYPTION_KEY_FILE")
+		}
+		if nkf != "" {
+			raw, rerr := os.ReadFile(nkf)
+			if rerr != nil {
+				log.Fatalf("[change-passphrase] read new key file %s: %v", nkf, rerr)
+			}
+			np = strings.TrimSpace(string(raw))
+		}
+		if np == "" {
+			log.Fatalf("[change-passphrase] specify -new-passphrase, -new-key-file, NEW_ENCRYPTION_KEY, or NEW_ENCRYPTION_KEY_FILE")
+		}
+		if cfg.SyncMetaToTG {
+			err := store.Run(ctx, func(ctx context.Context) error {
+				if !fs.HadLocalMetadata() {
+					if err := fs.RestoreFromTG(ctx); err != nil {
+						return err
+					}
+				}
+				return fs.ChangePassphrase(ctx, np)
+			})
+			if err != nil {
+				log.Fatalf("[change-passphrase] FAILED: %v", err)
+			}
+		} else {
+			if err := fs.ChangePassphrase(ctx, np); err != nil {
+				log.Fatalf("[change-passphrase] FAILED: %v", err)
+			}
+		}
+		log.Printf("[change-passphrase] OK: master key re-wrapped (vault.header & metadata.json updated; update encryption_key / encryption_key_file before next start)")
+		return
 	}
 
 	if *livetest {
@@ -270,6 +322,10 @@ func main() {
 			if cfg.DedupEnabled {
 				dedupStatus = "on"
 			}
+			zstdStatus := "off"
+			if cfg.ZstdEnabled {
+				zstdStatus = "on"
+			}
 			scheme := "http"
 			if cfg.TLSCert != "" && cfg.TLSKey != "" {
 				scheme = "https"
@@ -290,9 +346,9 @@ func main() {
 			if cfg.TrashEnabled {
 				trashStatus = "on (/" + cfg.TrashDir + ")"
 			}
-			log.Printf("[tgwebdav] listening on %s://%s (channel=%d, bots=%d, cache=%dMB, batch=%s, dedup=%s, gc=%s, trash=%s, encryption=%s, auth=%s%s)",
+			log.Printf("[tgwebdav] listening on %s://%s (channel=%d, bots=%d, cache=%dMB, batch=%s, zstd=%s, dedup=%s, gc=%s, trash=%s, encryption=%s, auth=%s%s)",
 				scheme, cfg.ListenAddr, cfg.ChannelID(), store.BotCount(), cfg.ReadCacheMB, batchStatus,
-				dedupStatus, cfg.BatchGCMode, trashStatus, encStatus, authStatus, roStatus)
+				zstdStatus, dedupStatus, cfg.BatchGCMode, trashStatus, encStatus, authStatus, roStatus)
 
 			var serveErr error
 			if cfg.TLSCert != "" && cfg.TLSKey != "" {
