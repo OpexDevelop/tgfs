@@ -205,19 +205,26 @@ func (f *FS) checkTrailer(path string) error {
 		return fmt.Errorf("node %s has no parts", path)
 	}
 	msgID, stored := node.Parts[0].MessageID, node.Parts[0].Size
+	totalSize := stored + UnifiedTrailerSlotSize
+	if bm, exists := f.meta.Batches[msgID]; exists && bm.TotalSize > 0 {
+		totalSize = bm.TotalSize
+	}
 	f.mu.RUnlock()
-	if stored+UnifiedTrailerSlotSize > tgstore.MaxPartBytes {
+	if totalSize > tgstore.MaxPartBytes {
 		return nil // too large for a single message: no trailer by design
 	}
-	tr, err := ReadBatchTrailerFromStore(context.Background(), f.store, msgID, stored+UnifiedTrailerSlotSize, f.cipher)
+	tr, err := ReadBatchTrailerFromStore(context.Background(), f.store, msgID, totalSize, f.cipher)
 	if err != nil {
-		return fmt.Errorf("message %d has no readable trailer: %w", msgID, err)
+		return fmt.Errorf("message %d has no readable trailer (totalSize=%d): %w", msgID, totalSize, err)
 	}
-	if len(tr.Files) != 1 || tr.Files[0].Path != path {
-		return fmt.Errorf("unexpected trailer contents: %+v", tr.Files)
+	for _, entry := range tr.Files {
+		if entry.Path == path {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("path %s not found in trailer: %+v", path, tr.Files)
 }
+
 
 // lookupTrashEntry returns the name under which path currently sits in the recycle bin.
 func (f *FS) lookupTrashEntry(path string) (string, bool) {
