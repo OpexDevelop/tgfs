@@ -2674,7 +2674,7 @@ type readFile struct {
 
 	initEncOnce sync.Once
 	initEncErr  error
-	encVersion  int
+	encSelfContained bool
 	encHdrSize  int
 	encAEAD     cipher.AEAD
 
@@ -2803,14 +2803,12 @@ func (r *readFile) ensureEncReady() error {
 			r.initEncErr = err
 			return
 		}
-		// v4 files reuse the cached master key (microseconds); legacy v1-v3 files
-		// derive their key from the passphrase once per open.
 		aead, hi, err := r.fs.cipher.FileAEAD(hdr)
 		if err != nil {
 			r.initEncErr = err
 			return
 		}
-		r.encVersion = hi.Version
+		r.encSelfContained = hi.SelfContained
 		r.encHdrSize = hi.HeaderSize
 		r.encAEAD = aead
 	})
@@ -2835,7 +2833,7 @@ func (r *readFile) chunkAt(idx int64) ([]byte, error) {
 		}
 		return nil, err
 	}
-	plain, err = tgcrypto.DecryptChunkWithAEAD(r.encAEAD, r.encVersion, uint64(idx), framed)
+	plain, err = tgcrypto.DecryptChunkWithAEAD(r.encAEAD, r.encSelfContained, uint64(idx), framed)
 	if err != nil {
 		log.Printf("[vfs] ERROR decrypt %s chunk=%d: %v", r.node.Name, idx, err)
 		return nil, err

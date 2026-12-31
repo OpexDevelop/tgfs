@@ -2,172 +2,154 @@ package crypto
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/binary"
 	"testing"
 )
 
-func TestEncryptDecryptV3RoundTripAndRandomAccess(t *testing.T) {
-	plain := make([]byte, 2*PlainChunkSize+12345)
-	if _, err := rand.Read(plain); err != nil {
-		t.Fatalf("rand.Read: %v", err)
+func mustCipher(t *testing.T, pass string, p Params) *Cipher {
+	t.Helper()
+	c, err := NewCipher(pass, p)
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
 	}
+	return c
+}
 
-	pass := "super-secret-passphrase"
-	var enc bytes.Buffer
-	pSize, eSize, err := EncryptStream(&enc, bytes.NewReader(plain), pass)
+func TestCipherRoundTripRandomAccessAndTamper(t *testing.T) {
+	fast := Params{Time: 1, MemKB: 8 * 1024, Threads: 1}
+	c := mustCipher(t, "correct horse", fast)
+
+	plain := make([]byte, 2*PlainChunkSize+12345)
+	for i := range plain {
+		plain[i] = byte(i * 7)
+	}
+	var buf bytes.Buffer
+	pSize, eSize, err := c.EncryptStream(&buf, bytes.NewReader(plain))
 	if err != nil {
 		t.Fatalf("EncryptStream: %v", err)
 	}
-	if pSize != int64(len(plain)) {
-		t.Fatalf("plain size mismatch: got %d, want %d", pSize, len(plain))
+	if pSize != int64(len(plain)) || eSize != c.EncryptedSize(pSize) || int64(buf.Len()) != eSize {
+		t.Fatalf("sizes: plain=%d enc=%d len=%d want=%d", pSize, eSize, buf.Len(), c.EncryptedSize(pSize))
 	}
-	if wantEnc := EncryptedSize(pSize); eSize != wantEnc || int64(enc.Len()) != wantEnc {
-		t.Fatalf("encrypted size mismatch: got %d / %d, want %d", eSize, enc.Len(), wantEnc)
+	enc := buf.Bytes()
+	if string(enc[:8]) != MagicData {
+		t.Fatalf("expected %s header, got %q", MagicData, enc[:8])
+	}
+	hi, err := ParseHeader(enc[:HeaderSizeData])
+	if err != nil || hi.SelfContained || hi.HeaderSize != HeaderSizeData || len(hi.FileSalt) != SaltSize {
+		t.Fatalf("unexpected header: %+v err=%v", hi, err)
 	}
 
-	encBytes := enc.Bytes()
-	hi, err := ParseHeader(encBytes[:HeaderSize])
+	// Random access to the last partial chunk.
+	aead, hi2, err := c.FileAEAD(enc)
 	if err != nil {
-		t.Fatalf("ParseHeader: %v", err)
+		t.Fatalf("FileAEAD: %v", err)
 	}
-	if hi.Version != 3 {
-		t.Fatalf("expected TGWDENC3 version=3, got %d", hi.Version)
-	}
-	if hi.KDFTime != Argon2Time || hi.KDFMemKB != Argon2MemoryKB || hi.KDFThreads != Argon2Threads {
-		t.Fatalf("embedded KDF params mismatch: %+v", hi)
-	}
-
-	aead, err := NewAEADFromHeader(pass, hi)
-	if err != nil {
-		t.Fatalf("NewAEADFromHeader: %v", err)
+	off, length, plainLen := ChunkRangeFor(2, pSize, hi2.HeaderSize)
+	chunk, err := DecryptChunkWithAEAD(aead, hi2.SelfContained, 2, enc[off:off+length])
+	if err != nil || int64(len(chunk)) != plainLen || !bytes.Equal(chunk, plain[2*PlainChunkSize:]) {
+		t.Fatalf("random-access chunk mismatch: err=%v len=%d", err, len(chunk))
 	}
 
-	// Random-access decrypt chunk #2 (the partial trailing chunk) directly.
-	off, length, plainLen := ChunkRange(2, pSize)
-	gotChunk, err := DecryptChunkWithAEAD(aead, hi.Version, 2, encBytes[off:off+length])
-	if err != nil {
-		t.Fatalf("DecryptChunkWithAEAD(2): %v", err)
-	}
-	if int64(len(gotChunk)) != plainLen {
-		t.Fatalf("chunk 2 length: got %d, want %d", len(gotChunk), plainLen)
-	}
-	wantChunk := plain[2*PlainChunkSize:]
-	if !bytes.Equal(gotChunk, wantChunk) {
-		t.Fatalf("chunk 2 plaintext mismatch")
+	got, err := c.DecryptBytes(enc)
+	if err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("DecryptBytes mismatch: %v", err)
 	}
 
-	// Full DecryptAll check.
-	allPlain, err := DecryptAll(encBytes, pass)
-	if err != nil {
-		t.Fatalf("DecryptAll: %v", err)
-	}
-	if !bytes.Equal(allPlain, plain) {
-		t.Fatalf("DecryptAll mismatch")
+	// Tampering must be detected.
+	enc[HeaderSizeData+100] ^= 0x01
+	if _, err := c.DecryptBytes(enc); err == nil {
+		t.Fatalf("expected authentication failure after tampering")
 	}
 
-	// Wrong passphrase must fail authentication.
-	if _, err := DecryptAll(encBytes, "wrong-pass"); err == nil {
-		t.Fatalf("expected authentication error with wrong passphrase")
+	// Empty payload round-trip.
+	emptyEnc, err := c.EncryptBytes(nil)
+	if err != nil || int64(len(emptyEnc)) != c.EncryptedSize(0) {
+		t.Fatalf("empty encrypt: len=%d want=%d err=%v", len(emptyEnc), c.EncryptedSize(0), err)
 	}
-
-	// Corrupt a byte in the middle chunk: must fail, not return garbage.
-	encBytes[len(encBytes)/2] ^= 0xff
-	if _, err := DecryptAll(encBytes, pass); err == nil {
-		t.Fatalf("expected authentication error with corrupted ciphertext")
+	emptyDec, err := c.DecryptBytes(emptyEnc)
+	if err != nil || len(emptyDec) != 0 {
+		t.Fatalf("empty decrypt: len=%d err=%v", len(emptyDec), err)
 	}
 }
 
-// buildLegacy encrypts a small buffer in the v1 or v2 on-disk format (header + single chunk).
-func buildLegacy(t *testing.T, version int, pass string, plain []byte) []byte {
-	t.Helper()
-	salt := make([]byte, SaltSize)
-	for i := range salt {
-		salt[i] = byte(i + 1)
-	}
-	aead, err := NewAEADForVersion(pass, version, salt)
+func TestCipherSelfContainedMetadataAndAdoptWrap(t *testing.T) {
+	fast := Params{Time: 1, MemKB: 8 * 1024, Threads: 1}
+	c := mustCipher(t, "pass", fast)
+
+	metaBlob, err := c.EncryptSelfContainedBytes([]byte("metadata payload"))
 	if err != nil {
-		t.Fatalf("NewAEADForVersion(v%d): %v", version, err)
+		t.Fatal(err)
 	}
-	var enc bytes.Buffer
-	magic := MagicV1
-	if version == 2 {
-		magic = MagicV2
-	}
-	enc.WriteString(magic)
-	enc.Write(salt)
-	nonce := make([]byte, NonceSize)
-	ct := aead.Seal(nil, nonce, plain, chunkAAD(version, 0))
-	enc.Write(nonce)
-	enc.Write(ct)
-	return enc.Bytes()
-}
-
-func TestDecryptLegacyV1V2Compatibility(t *testing.T) {
-	pass := "legacy-pass"
-	plain := []byte("hello from legacy TGWDENC1")
-
-	// v1 (PBKDF2) file.
-	encV1 := buildLegacy(t, 1, pass, plain)
-	got, err := DecryptAll(encV1, pass)
-	if err != nil {
-		t.Fatalf("DecryptAll(v1): %v", err)
-	}
-	if !bytes.Equal(got, plain) {
-		t.Fatalf("v1 plaintext mismatch: got %q, want %q", got, plain)
+	if string(metaBlob[:8]) != MagicWrap {
+		t.Fatalf("expected %s header, got %q", MagicWrap, metaBlob[:8])
 	}
 
-	// v2 (Argon2id, hardcoded params) file.
-	encV2 := buildLegacy(t, 2, pass, plain)
-	got, err = DecryptAll(encV2, pass)
-	if err != nil {
-		t.Fatalf("DecryptAll(v2): %v", err)
-	}
-	if !bytes.Equal(got, plain) {
-		t.Fatalf("v2 plaintext mismatch: got %q, want %q", got, plain)
+	// A fresh process with only the passphrase can decrypt self-contained metadata.
+	fresh := mustCipher(t, "pass", fast)
+	got, err := fresh.DecryptBytes(metaBlob)
+	if err != nil || string(got) != "metadata payload" {
+		t.Fatalf("fresh decrypt self-contained: got=%q err=%v", got, err)
 	}
 
-	// Legacy random access offsets use the 24-byte header.
-	off, length, plainLen := LegacyChunkRange(0, int64(len(plain)))
-	if off != int64(HeaderSizeLegacy) || length != int64(len(plain))+FrameOverhead || plainLen != int64(len(plain)) {
-		t.Fatalf("unexpected legacy chunk range: off=%d len=%d plain=%d", off, length, plainLen)
+	// Wrong passphrase fails.
+	wrong := mustCipher(t, "wrong", fast)
+	if _, err := wrong.DecryptBytes(metaBlob); err == nil {
+		t.Fatalf("expected auth error with wrong passphrase")
+	}
+	if _, err := wrong.AdoptWrap(c.WrapHeader()); err == nil {
+		t.Fatalf("expected AdoptWrap error with wrong passphrase")
+	}
+
+	// Raising Argon2id params re-wraps the same master key.
+	upgraded := mustCipher(t, "pass", Params{Time: 2, MemKB: 16 * 1024, Threads: 2})
+	persist, err := upgraded.AdoptWrap(c.WrapHeader())
+	if err != nil || persist == "" {
+		t.Fatalf("AdoptWrap with upgraded params: persist=%q err=%v", persist, err)
 	}
 }
 
-func TestParseHeaderV3Params(t *testing.T) {
-	hdr := make([]byte, HeaderSize)
-	copy(hdr[:8], MagicV3)
-	for i := range hdr[8:24] {
-		hdr[8+i] = byte(i)
-	}
-	binary.BigEndian.PutUint32(hdr[24:28], 3)
-	binary.BigEndian.PutUint32(hdr[28:32], 64*1024)
-	hdr[32] = 4
+func TestCipherInstantPassphraseRotation(t *testing.T) {
+	fast := Params{Time: 1, MemKB: 8 * 1024, Threads: 1}
+	c := mustCipher(t, "old-secret-pass", fast)
 
-	hi, err := ParseHeader(hdr)
+	plain := make([]byte, PlainChunkSize+4321)
+	for i := range plain {
+		plain[i] = byte((i*13 + 7) & 0xff)
+	}
+	enc, err := c.EncryptBytes(plain)
 	if err != nil {
-		t.Fatalf("ParseHeader: %v", err)
-	}
-	if hi.KDFTime != 3 || hi.KDFMemKB != 64*1024 || hi.KDFThreads != 4 || hi.HeaderSize != HeaderSize {
-		t.Fatalf("unexpected parsed header: %+v", hi)
+		t.Fatalf("EncryptBytes: %v", err)
 	}
 
-	// Truncated v3 header must fail.
-	if _, err := ParseHeader(hdr[:HeaderSizeLegacy]); err == nil {
-		t.Fatalf("expected error on truncated v3 header")
+	// Rotate passphrase without touching enc bytes.
+	newWrap, err := c.ChangePassphrase("brand-new-passphrase", fast)
+	if err != nil || newWrap == "" {
+		t.Fatalf("ChangePassphrase: wrap=%q err=%v", newWrap, err)
+	}
+
+	// Old passphrase fails.
+	oldCiph := mustCipher(t, "old-secret-pass", fast)
+	if _, err := oldCiph.AdoptWrap(newWrap); err == nil {
+		t.Fatalf("expected old passphrase to fail after rotation")
+	}
+
+	// New passphrase unlocks the original master key and reads old data files.
+	newCiph := mustCipher(t, "brand-new-passphrase", fast)
+	if _, err := newCiph.AdoptWrap(newWrap); err != nil {
+		t.Fatalf("AdoptWrap with new passphrase: %v", err)
+	}
+	got, err := newCiph.DecryptBytes(enc)
+	if err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("decrypt old file after rotation failed: err=%v len=%d", err, len(got))
 	}
 }
 
-func TestEncryptedSizeEmptyFile(t *testing.T) {
-	var enc bytes.Buffer
-	pSize, eSize, err := EncryptStream(&enc, bytes.NewReader(nil), "pass")
-	if err != nil {
-		t.Fatalf("EncryptStream empty: %v", err)
+func TestParamsNormalized(t *testing.T) {
+	if got := (Params{}).Normalized(); got != DefaultParams() {
+		t.Fatalf("zero params must become defaults: %+v", got)
 	}
-	if pSize != 0 || eSize != HeaderSize || EncryptedSize(0) != HeaderSize {
-		t.Fatalf("unexpected empty sizes: p=%d e=%d calc=%d", pSize, eSize, EncryptedSize(0))
-	}
-	if LegacyEncryptedSize(0) != HeaderSizeLegacy {
-		t.Fatalf("unexpected legacy empty size: %d", LegacyEncryptedSize(0))
+	got := Params{Time: 1000, MemKB: 1, Threads: 200}.Normalized()
+	if got.Time != maxArgon2Time || got.MemKB != minArgon2MemKB || got.Threads != maxArgon2Thr {
+		t.Fatalf("params must be clamped: %+v", got)
 	}
 }

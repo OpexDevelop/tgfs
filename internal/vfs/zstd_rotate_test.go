@@ -63,14 +63,14 @@ func TestFSChangePassphraseAndVaultHeader(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	// Encrypt a TGWDENC5 data blob using the initial cipher (simulating a file stored in Telegram).
+	// Encrypt a TGFSENC1 data blob using the initial cipher (simulating a file stored in Telegram).
 	payload := []byte("super secret document stored in telegram")
 	encBlob, err := fs.Cipher().EncryptBytes(payload)
 	if err != nil {
 		t.Fatalf("EncryptBytes: %v", err)
 	}
-	if string(encBlob[:8]) != tgcrypto.MagicV5 {
-		t.Fatalf("expected TGWDENC5, got %q", encBlob[:8])
+	if string(encBlob[:8]) != tgcrypto.MagicData {
+		t.Fatalf("expected TGFSENC1, got %q", encBlob[:8])
 	}
 
 	// Rotate passphrase without touching encBlob.
@@ -93,7 +93,7 @@ func TestFSChangePassphraseAndVaultHeader(t *testing.T) {
 		t.Fatalf("expected old passphrase to fail after rotation")
 	}
 
-	// Opening with the NEW passphrase must succeed and decrypt the old TGWDENC5 blob!
+	// Opening with the NEW passphrase must succeed and decrypt the old TGFSENC1 blob!
 	fs2, err := New(nil, dir, Options{
 		EncryptionKey:        "rotated-pass-2026",
 		Argon2:               fastArgon,
