@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	tgcrypto "tgwebdav/internal/crypto"
 	"tgwebdav/internal/tgstore"
 )
 
@@ -179,20 +180,23 @@ func TestMetadataSnapshotEncryptAndGzipRoundTrip(t *testing.T) {
 			Children: map[string]*Node{
 				"secret.pdf": {Name: "secret.pdf", Size: 4242, SHA256: "deadbeef"},
 			},
-	},
+		},
 	}
 
-	key := "strong-random-key-for-metadata"
-	encoded, err := encodeMetadataSnapshot(m, key)
+	ciph, err := tgcrypto.NewCipher("strong-random-key-for-metadata", tgcrypto.Params{})
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	encoded, err := encodeMetadataSnapshot(m, ciph)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	// Must fail without key.
-	if _, err := decodeMetadataSnapshot(encoded, ""); err == nil {
+	if _, err := decodeMetadataSnapshot(encoded, nil); err == nil {
 		t.Fatalf("expected error decoding encrypted metadata without key")
 	}
 	// Must succeed with right key.
-	decoded, err := decodeMetadataSnapshot(encoded, key)
+	decoded, err := decodeMetadataSnapshot(encoded, ciph)
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
@@ -386,13 +390,13 @@ func TestUnifiedTrailerSlotLayout(t *testing.T) {
 
 	// Message layout: [file bytes][space padding][trailer][footer] with a fixed slot size.
 	fileBytes := bytes.Repeat([]byte("Z"), 4096)
-	slot := BuildUnifiedTrailerSlot(tr, "", UnifiedTrailerSlotSize)
+	slot := BuildUnifiedTrailerSlot(tr, nil, UnifiedTrailerSlotSize)
 	if len(slot) != UnifiedTrailerSlotSize {
 		t.Fatalf("slot must be exactly %d bytes, got %d", UnifiedTrailerSlotSize, len(slot))
 	}
 	msg := append(append([]byte(nil), fileBytes...), slot...)
 
-	got, err := DecodeBatchTrailerFromBytes(msg, "")
+	got, err := DecodeBatchTrailerFromBytes(msg, nil)
 	if err != nil {
 		t.Fatalf("DecodeBatchTrailerFromBytes: %v", err)
 	}
@@ -401,15 +405,23 @@ func TestUnifiedTrailerSlotLayout(t *testing.T) {
 	}
 
 	// Encrypted trailer variant must not leak the path and must decode with the key.
-	encSlot := BuildUnifiedTrailerSlot(tr, "slot-key", UnifiedTrailerSlotSize)
+	slotKey, err := tgcrypto.NewCipher("slot-key", tgcrypto.Params{})
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	encSlot := BuildUnifiedTrailerSlot(tr, slotKey, UnifiedTrailerSlotSize)
 	if bytes.Contains(encSlot, []byte("/movies/big.mkv")) {
 		t.Fatalf("encrypted trailer slot leaked plaintext path")
 	}
 	encMsg := append(append([]byte(nil), fileBytes...), encSlot...)
-	if _, err := DecodeBatchTrailerFromBytes(encMsg, "wrong-key"); err == nil {
+	wrongKey, err := tgcrypto.NewCipher("wrong-key", tgcrypto.Params{})
+	if err != nil {
+		t.Fatalf("NewCipher(wrong): %v", err)
+	}
+	if _, err := DecodeBatchTrailerFromBytes(encMsg, wrongKey); err == nil {
 		t.Fatalf("expected error with wrong key")
 	}
-	gotEnc, err := DecodeBatchTrailerFromBytes(encMsg, "slot-key")
+	gotEnc, err := DecodeBatchTrailerFromBytes(encMsg, slotKey)
 	if err != nil {
 		t.Fatalf("DecodeBatchTrailerFromBytes encrypted: %v", err)
 	}

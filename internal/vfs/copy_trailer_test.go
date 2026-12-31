@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	tgcrypto "tgwebdav/internal/crypto"
 	"tgwebdav/internal/tgstore"
 )
 
@@ -41,12 +42,12 @@ func TestBatchTrailerEncodeDecodePlainAndEncrypted(t *testing.T) {
 	body := bytes.Repeat([]byte("X"), 3072)
 
 	// 1. Unencrypted trailer (gzipped).
-	encPlain, err := EncodeBatchTrailer(tr, "")
+	encPlain, err := EncodeBatchTrailer(tr, nil)
 	if err != nil {
 		t.Fatalf("EncodeBatchTrailer plain: %v", err)
 	}
 	fullPlain := append(append([]byte(nil), body...), encPlain...)
-	gotPlain, err := DecodeBatchTrailerFromBytes(fullPlain, "")
+	gotPlain, err := DecodeBatchTrailerFromBytes(fullPlain, nil)
 	if err != nil {
 		t.Fatalf("DecodeBatchTrailerFromBytes plain: %v", err)
 	}
@@ -54,8 +55,12 @@ func TestBatchTrailerEncodeDecodePlainAndEncrypted(t *testing.T) {
 		t.Fatalf("unexpected plain trailer: %+v", gotPlain)
 	}
 
-	// 2. Encrypted trailer (gzip + TGWDENC2 Argon2id).
-	encSec, err := EncodeBatchTrailer(tr, "batch-secret-key")
+	// 2. Encrypted trailer (gzip + AES-256-GCM envelope encryption).
+	sec, err := tgcrypto.NewCipher("batch-secret-key", tgcrypto.Params{})
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	encSec, err := EncodeBatchTrailer(tr, sec)
 	if err != nil {
 		t.Fatalf("EncodeBatchTrailer encrypted: %v", err)
 	}
@@ -63,10 +68,14 @@ func TestBatchTrailerEncodeDecodePlainAndEncrypted(t *testing.T) {
 		t.Fatalf("encrypted batch trailer leaked plaintext path")
 	}
 	fullSec := append(append([]byte(nil), body...), encSec...)
-	if _, err := DecodeBatchTrailerFromBytes(fullSec, "wrong-key"); err == nil {
+	wrong, err := tgcrypto.NewCipher("wrong-key", tgcrypto.Params{})
+	if err != nil {
+		t.Fatalf("NewCipher(wrong): %v", err)
+	}
+	if _, err := DecodeBatchTrailerFromBytes(fullSec, wrong); err == nil {
 		t.Fatalf("expected error decoding encrypted trailer with wrong key")
 	}
-	gotSec, err := DecodeBatchTrailerFromBytes(fullSec, "batch-secret-key")
+	gotSec, err := DecodeBatchTrailerFromBytes(fullSec, sec)
 	if err != nil {
 		t.Fatalf("DecodeBatchTrailerFromBytes encrypted: %v", err)
 	}

@@ -31,5 +31,12 @@
   "batch_gc_min_dead_mb": 32,
   "batch_gc_mode": "compact",
   "dedup_enabled": true,
-  "unified_batching": true
+  "argon2_memory_mb": 32,
+  "argon2_time": 2,
+  "argon2_threads": 2,
+  "encrypt_local_metadata": true,
+  "trash_enabled": true,
+  "trash_dir": ".trash",
+  "trash_max_age_days": 7,
+  "trash_max_size_mb": 0
 }

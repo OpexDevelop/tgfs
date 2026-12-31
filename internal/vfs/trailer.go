@@ -58,7 +58,7 @@ type BatchTrailer struct {
 // data; the trailer self-locates from the footer at the very end of the message.
 // If the encoded trailer does not fit the slot, the whole slot is filled with spaces
 // (no footer), meaning the message simply carries no recoverable trailer.
-func BuildUnifiedTrailerSlot(tr BatchTrailer, encKey string, slotSize int) []byte {
+func BuildUnifiedTrailerSlot(tr BatchTrailer, enc *tgcrypto.Cipher, slotSize int) []byte {
 	out := make([]byte, slotSize)
 	for i := range out {
 		out[i] = ' '
@@ -66,7 +66,7 @@ func BuildUnifiedTrailerSlot(tr BatchTrailer, encKey string, slotSize int) []byt
 	if slotSize <= batchTrailerFooterSize {
 		return out
 	}
-	tb, err := EncodeBatchTrailer(tr, encKey)
+	tb, err := EncodeBatchTrailer(tr, enc)
 	if err != nil || len(tb) > slotSize {
 		return out
 	}
@@ -74,9 +74,9 @@ func BuildUnifiedTrailerSlot(tr BatchTrailer, encKey string, slotSize int) []byt
 	return out
 }
 
-// EncodeBatchTrailer serializes, gzips, optionally encrypts (TGWDENC2), and frames
+// EncodeBatchTrailer serializes, gzips, optionally encrypts (when enc is set), and frames
 // the trailer as: [payload][uint32 big-endian len(payload)]["TGWDBAT1"].
-func EncodeBatchTrailer(tr BatchTrailer, encKey string) ([]byte, error) {
+func EncodeBatchTrailer(tr BatchTrailer, enc *tgcrypto.Cipher) ([]byte, error) {
 	if tr.Version == 0 {
 		tr.Version = 1
 	}
@@ -98,12 +98,11 @@ func EncodeBatchTrailer(tr BatchTrailer, encKey string) ([]byte, error) {
 	}
 
 	payload := gzBuf.Bytes()
-	if encKey != "" {
-		var encBuf bytes.Buffer
-		if _, _, err := tgcrypto.EncryptStream(&encBuf, bytes.NewReader(payload), encKey); err != nil {
+	if enc != nil {
+		var err error
+		if payload, err = enc.EncryptBytes(payload); err != nil {
 			return nil, fmt.Errorf("encrypt batch trailer: %w", err)
 		}
-		payload = encBuf.Bytes()
 	}
 	if len(payload) > maxBatchTrailerBytes {
 		return nil, fmt.Errorf("batch trailer too large (%d bytes)", len(payload))
@@ -132,14 +131,14 @@ func DecodeBatchTrailerFooter(footer []byte) (int64, error) {
 	return n, nil
 }
 
-// DecodeBatchTrailerPayload decodes a framed trailer payload (gzipped and optionally TGWDENC1/TGWDENC2 encrypted).
-func DecodeBatchTrailerPayload(payload []byte, encKey string) (BatchTrailer, error) {
+// DecodeBatchTrailerPayload decodes a framed trailer payload (gzipped and optionally encrypted).
+func DecodeBatchTrailerPayload(payload []byte, enc *tgcrypto.Cipher) (BatchTrailer, error) {
 	data := payload
 	if tgcrypto.IsEncryptedHeader(data) {
-		if encKey == "" {
+		if enc == nil {
 			return BatchTrailer{}, fmt.Errorf("batch trailer is encrypted; set encryption_key or encryption_key_file")
 		}
-		dec, err := tgcrypto.DecryptAll(data, encKey)
+		dec, err := enc.DecryptBytes(data)
 		if err != nil {
 			return BatchTrailer{}, fmt.Errorf("decrypt batch trailer: %w", err)
 		}
@@ -167,7 +166,7 @@ func DecodeBatchTrailerPayload(payload []byte, encKey string) (BatchTrailer, err
 }
 
 // DecodeBatchTrailerFromBytes extracts and decodes the TGWDBAT1 trailer from a complete batch buffer.
-func DecodeBatchTrailerFromBytes(batchBytes []byte, encKey string) (BatchTrailer, error) {
+func DecodeBatchTrailerFromBytes(batchBytes []byte, enc *tgcrypto.Cipher) (BatchTrailer, error) {
 	payloadLen, err := DecodeBatchTrailerFooter(batchBytes)
 	if err != nil {
 		return BatchTrailer{}, err
@@ -176,12 +175,12 @@ func DecodeBatchTrailerFromBytes(batchBytes []byte, encKey string) (BatchTrailer
 	if start < 0 {
 		return BatchTrailer{}, ErrNoBatchTrailer
 	}
-	return DecodeBatchTrailerPayload(batchBytes[start:start+payloadLen], encKey)
+	return DecodeBatchTrailerPayload(batchBytes[start:start+payloadLen], enc)
 }
 
 // ReadBatchTrailerFromStore reads only the tail of a Telegram batch message via Range requests
 // and decodes its embedded TGWDBAT1 manifest without downloading the whole batch.
-func ReadBatchTrailerFromStore(ctx context.Context, store *tgstore.Store, msgID int, totalSize int64, encKey string) (BatchTrailer, error) {
+func ReadBatchTrailerFromStore(ctx context.Context, store *tgstore.Store, msgID int, totalSize int64, enc *tgcrypto.Cipher) (BatchTrailer, error) {
 	if totalSize < batchTrailerFooterSize {
 		return BatchTrailer{}, ErrNoBatchTrailer
 	}
@@ -201,5 +200,5 @@ func ReadBatchTrailerFromStore(ctx context.Context, store *tgstore.Store, msgID 
 	if err != nil {
 		return BatchTrailer{}, err
 	}
-	return DecodeBatchTrailerPayload(payload, encKey)
+	return DecodeBatchTrailerPayload(payload, enc)
 }

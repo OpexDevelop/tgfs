@@ -129,8 +129,13 @@ func (f *FS) Copy(ctx context.Context, srcName, dstName string, overwrite bool, 
 			return false, os.ErrExist
 		}
 		overwritten = true
-		collectParts(existing, &overwrittenParts)
-		delete(dstParent.Children, dstBase)
+		// The replaced node goes to the recycle bin when possible.
+		if f.canTrashLocked(existing) {
+			f.moveToTrashLocked(existing, dstBase)
+		} else {
+			collectParts(existing, &overwrittenParts)
+			delete(dstParent.Children, dstBase)
+		}
 	}
 
 	cloned := cloneNodeLocked(srcNode, dstBase, !depthZero)
