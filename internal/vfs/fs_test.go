@@ -103,7 +103,7 @@ func TestRenameOverwriteAccountsDeadBytes(t *testing.T) {
 	ctx := context.Background()
 	fs, err := New(nil, dir, Options{BatchEnabled: true, BatchGCRatio: 0.85, BatchGCMinDeadMB: 0})
 	if err != nil {
-		t.Fatalf("New: %v", err)
+		t.Fatal(err)
 	}
 
 	fs.mu.Lock()
@@ -179,7 +179,7 @@ func TestMetadataSnapshotEncryptAndGzipRoundTrip(t *testing.T) {
 			Children: map[string]*Node{
 				"secret.pdf": {Name: "secret.pdf", Size: 4242, SHA256: "deadbeef"},
 			},
-		},
+	},
 	}
 
 	key := "strong-random-key-for-metadata"
@@ -267,7 +267,7 @@ func TestDedupReusesExistingParts(t *testing.T) {
 	fs.mu.Unlock()
 
 	// Write the identical content to a new path through the batch writer:
-	// dedup must reuse a.txt parts without touching the (nil) store.
+	// dedup must reuse a.txt's parts without touching the (nil) store.
 	w := newBatchWriteFile(ctx, fs, "/b.txt", int64(len(content)))
 	if _, err := w.Write(content); err != nil {
 		t.Fatalf("write: %v", err)

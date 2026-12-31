@@ -253,8 +253,8 @@ func (v *vfsReaderAt) Close() error {
 // client is trying to resume/sparse-write, which the streaming VFS cannot honor —
 // better to fail loudly than to silently corrupt the file.
 type vfsWriterAt struct {
-	mu   sync.Mutex
-	f    interface {
+	mu sync.Mutex
+	f  interface {
 		io.Writer
 		io.Closer
 	}

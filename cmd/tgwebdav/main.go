@@ -198,15 +198,15 @@ func main() {
 				defer ticker.Stop()
 				for {
 					select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					if err := fs.BackupMetadataToTG(ctx, false); err != nil {
-						log.Printf("[meta-sync] error: %v", err)
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						if err := fs.BackupMetadataToTG(ctx, false); err != nil {
+							log.Printf("[meta-sync] error: %v", err)
+						}
 				}
 				}
-			}
-		}()
+			}()
 		}
 
 		errCh := make(chan error, 2)
@@ -215,9 +215,9 @@ func main() {
 			sftpServer := sftpsrv.New(cfg.SFTPListen, cfg.SFTPUser, cfg.SFTPPass, cfg.DataDir, fs)
 			go func() {
 				if err := sftpServer.ListenAndServe(ctx); err != nil {
-				errCh <- err
-			}
-		}()
+						errCh <- err
+				}
+			}()
 		}
 
 		go func() {

@@ -64,7 +64,7 @@ type BotStatus struct {
 type StoreStats struct {
 	ChannelType     string      `json:"channel_type"`
 	BotsTotal       int         `json:"bots_total"`
-	BotsAlive       int         `json:"bots_alive"`
+	BotsAlive      int         `json:"bots_alive"`
 	BlockCacheItems int         `json:"block_cache_items"`
 	BlockCacheMax   int         `json:"block_cache_max"`
 	DocCacheItems   int         `json:"doc_cache_items"`
@@ -111,12 +111,12 @@ func (m floodWaitMiddleware) Handle(next tg.Invoker) telegram.InvokeFunc {
 				log.Printf("[tgstore] bot#%d FLOOD_WAIT %v -> waiting %v (attempt %d/30)", m.worker.index, d, wait, attempt+1)
 				timer := time.NewTimer(wait)
 				select {
-			case <-timer.C:
-				continue
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			}
+				case <-timer.C:
+					continue
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				}
 			}
 			return err
 		}
@@ -288,7 +288,7 @@ type inflightDoc struct {
 	err  error
 }
 
-// parseBotID extracts the numeric bot ID from a "<id>:<secret>" token.
+// botWorker represents one MTProto bot connection in the Store pool.
 func parseBotID(token string) int64 {
 	if idx := strings.IndexByte(token, ':'); idx > 0 {
 		if id, err := strconv.ParseInt(token[:idx], 10, 64); err == nil {
@@ -514,7 +514,7 @@ func (s *Store) Stats() StoreStats {
 		BotsTotal:       total,
 		BotsAlive:       alive,
 		BlockCacheItems: bcItems,
-		BlockCacheMax:   bcMax,
+		BlockCacheMax:  bcMax,
 		DocCacheItems:   dcItems,
 		Bots:            bots,
 	}
@@ -1127,7 +1127,8 @@ func (s *Store) aliveWorkersRotated() ([]*botWorker, error) {
 	return out, nil
 }
 
-// isDocMissingForBot reports whether bot botIdx is known to be unable to see msgID.
+// getDocument returns document metadata using any alive bot (with automatic fallback across bots).
+// Note: each bot has its own FileReference, so downloads always fetch via getDocumentForBot(w, msgID).
 func (s *Store) isDocMissingForBot(botIdx, msgID int) bool {
 	s.docMu.Lock()
 	_, miss := s.docMiss[docKey{botIdx: botIdx, msgID: msgID}]
@@ -1174,7 +1175,6 @@ func (s *Store) workersForMsg(msgID int) ([]*botWorker, error) {
 	return workers, nil
 }
 
-// getDocument returns document metadata using any alive bot (with automatic fallback across bots).
 func (s *Store) getDocument(ctx context.Context, msgID int) (*tg.Document, error) {
 	workers, err := s.workersForMsg(msgID)
 	if err != nil {
@@ -1474,7 +1474,7 @@ func (s *Store) downloadAlignedBlockWithBot(ctx context.Context, w *botWorker, m
 
 // ReadRange reads length bytes starting at offset from the document stored in msgID.
 // Uses strict 512 KiB alignment, a shared LRU cache, singleflight deduplication,
-// background read-ahead of the next block (sequential reads only), and Telegram's media-only FileDC pools.
+// background read-ahead of the next block, and Telegram's media-only FileDC pools.
 func (s *Store) ReadRange(ctx context.Context, msgID int, offset int64, length int64) ([]byte, error) {
 	if length <= 0 {
 		return nil, nil
@@ -1585,7 +1585,7 @@ type BatchStream struct {
 
 type batchCommitResult struct {
 	msgID int
-	err   error
+	err  error
 }
 
 // StartBatch opens a new streaming batch upload pinned to one alive bot in the pool.
@@ -1665,7 +1665,7 @@ func (b *BatchStream) Abort(err error) {
 type DocumentInfo struct {
 	MsgID    int
 	FileName string
-	Size     int64
+	Size    int64
 }
 
 // ListRecentDocuments walks the channel history backwards (newest first) and returns up to limit
@@ -1717,7 +1717,7 @@ func (s *Store) ListRecentDocuments(ctx context.Context, limit int) ([]DocumentI
 				continue
 			}
 			if msg.ID > maxID {
-				maxID = msg.ID
+			maxID = msg.ID
 			}
 			media, ok := msg.Media.(*tg.MessageMediaDocument)
 			if !ok {
@@ -1769,7 +1769,7 @@ func extractMessageID(updates tg.UpdatesClass) int {
 			}
 			if m, ok := upd.(*tg.UpdateMessageID); ok {
 				return m.ID
-				}
+			}
 		}
 	}
 	return 0
