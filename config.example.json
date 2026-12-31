@@ -28,5 +28,8 @@
   "batch_max_size_mb": 256,
   "batch_idle_sec": 8,
   "batch_gc_ratio": 0.85,
-  "batch_gc_min_dead_mb": 32
+  "batch_gc_min_dead_mb": 32,
+  "batch_gc_mode": "compact",
+  "dedup_enabled": true,
+  "unified_batching": true
 }
