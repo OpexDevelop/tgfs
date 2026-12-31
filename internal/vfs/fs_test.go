@@ -1,7 +1,10 @@
 package vfs
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"testing"
 	"time"
@@ -100,7 +103,7 @@ func TestRenameOverwriteAccountsDeadBytes(t *testing.T) {
 	ctx := context.Background()
 	fs, err := New(nil, dir, Options{BatchEnabled: true, BatchGCRatio: 0.85, BatchGCMinDeadMB: 0})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("New: %v", err)
 	}
 
 	fs.mu.Lock()
@@ -234,5 +237,223 @@ func TestReaderRefcountDefersDelete(t *testing.T) {
 	fs.readerMu.Unlock()
 	if stillCounted || stillPending {
 		t.Fatalf("expected refcount and pendingDelete to clear on release")
+	}
+}
+
+// --- Deduplication -----------------------------------------------------------
+
+func TestDedupReusesExistingParts(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	fs, err := New(nil, dir, Options{DedupEnabled: true})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Seed a committed file with known content and hash.
+	content := []byte("hello dedup world")
+	sum := sha256.Sum256(content)
+	sumHex := hex.EncodeToString(sum[:])
+	fs.mu.Lock()
+	fs.meta.Root.Children["a.txt"] = &Node{
+		Name:    "a.txt",
+		IsDir:   false,
+		Size:    int64(len(content)),
+		EncSize: int64(len(content)),
+		SHA256:  sumHex,
+		ModTime: time.Now().UTC(),
+		Parts:   []tgstore.UploadedPart{{MessageID: 500, Offset: 32, Size: int64(len(content))}},
+	}
+	fs.mu.Unlock()
+
+	// Write the identical content to a new path through the batch writer:
+	// dedup must reuse a.txt parts without touching the (nil) store.
+	w := newBatchWriteFile(ctx, fs, "/b.txt", int64(len(content)))
+	if _, err := w.Write(content); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close (dedup expected to succeed without a store): %v", err)
+	}
+
+	fs.mu.RLock()
+	b := fs.meta.Root.Children["b.txt"]
+	fs.mu.RUnlock()
+	if b == nil {
+		t.Fatalf("b.txt missing after dedup write")
+	}
+	if len(b.Parts) != 1 || b.Parts[0].MessageID != 500 || b.Parts[0].Offset != 32 {
+		t.Fatalf("b.txt must share a.txt parts, got %+v", b.Parts)
+	}
+	if b.PendingBatchID != 0 {
+		t.Fatalf("dedup node must not be pending")
+	}
+	stats := fs.Stats()
+	if stats.DedupHits != 1 || stats.DedupSavedBytes != int64(len(content)) {
+		t.Fatalf("dedup stats mismatch: %+v", stats)
+	}
+
+	// A different content must NOT dedup (and fails only because store is nil).
+	other := []byte("completely different payload here")
+	w2 := newBatchWriteFile(ctx, fs, "/c.txt", int64(len(other)))
+	if _, err := w2.Write(other); err != nil {
+		t.Fatalf("write2: %v", err)
+	}
+	if err := w2.Close(); err == nil {
+		t.Fatalf("expected error writing to nil store for non-dedup content")
+	}
+}
+
+func TestDedupRespectsEncryptionState(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	// Dedup enabled AND encryption enabled: a plaintext source node must not be
+	// reused for an encrypted write (the clone would point at plaintext bytes).
+	fs, err := New(nil, dir, Options{DedupEnabled: true, EncryptionKey: "secret"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	content := []byte("payload")
+	sum := sha256.Sum256(content)
+	fs.mu.Lock()
+	fs.meta.Root.Children["plain.bin"] = &Node{
+		Name:    "plain.bin",
+		IsDir:   false,
+		Size:    int64(len(content)),
+		SHA256:  hex.EncodeToString(sum[:]),
+		ModTime: time.Now().UTC(),
+		Parts:   []tgstore.UploadedPart{{MessageID: 9, Size: int64(len(content))}},
+	}
+	fs.mu.Unlock()
+
+	w := newBatchWriteFile(ctx, fs, "/enc.bin", int64(len(content)))
+	if _, err := w.Write(content); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	// No dedup must happen: the write proceeds to encrypt+append and fails on the nil store.
+	if err := w.Close(); err == nil {
+		t.Fatalf("expected store error (dedup must not reuse a plaintext node for an encrypted write)")
+	}
+	if _, err := fs.Stat(ctx, "/enc.bin"); !os.IsNotExist(err) {
+		t.Fatalf("enc.bin must not exist, got err=%v", err)
+	}
+}
+
+// --- Lazy GC mode -----------------------------------------------------------
+
+func TestLazyGCModeNeverCompacts(t *testing.T) {
+	dir := t.TempDir()
+	fs, err := New(nil, dir, Options{BatchGCMode: "lazy", BatchGCRatio: 0.85, BatchGCMinDeadMB: 0})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	mb := int64(1024 * 1024)
+	fs.mu.Lock()
+	fs.meta.Batches[100] = &BatchMeta{MessageID: 100, TotalSize: 100 * mb, TotalFiles: 4}
+	// 90% dead, above ratio and floor: compact mode would compact, lazy must not.
+	del, comp := fs.markPartsDeletedLocked([]tgstore.UploadedPart{{MessageID: 100, Offset: 0, Size: 90 * mb}})
+	if len(del) != 0 || len(comp) != 0 {
+		t.Fatalf("lazy mode must not schedule compaction: del=%v comp=%v", del, comp)
+	}
+	// Full deletion still works in lazy mode.
+	del, comp = fs.markPartsDeletedLocked([]tgstore.UploadedPart{
+		{MessageID: 100, Offset: 90 * mb, Size: 5 * mb},
+		{MessageID: 100, Offset: 95 * mb, Size: 5 * mb},
+	})
+	if len(del) != 1 || del[0] != 100 || len(comp) != 0 {
+		t.Fatalf("lazy mode must still full-delete: del=%v comp=%v", del, comp)
+	}
+	fs.mu.Unlock()
+}
+
+// --- Unified single-file batches -------------------------------------------
+
+func TestUnifiedTrailerSlotLayout(t *testing.T) {
+	tr := BatchTrailer{
+		Version:   1,
+		CreatedAt: 1735500000,
+		Files: []BatchTrailerEntry{{
+			Path:      "/movies/big.mkv",
+			Offset:    0,
+			Size:      4096,
+			PlainSize: 4096,
+			SHA256:    "cafe",
+			ModTime:   1735500000,
+		}},
+	}
+
+	// Message layout: [file bytes][space padding][trailer][footer] with a fixed slot size.
+	fileBytes := bytes.Repeat([]byte("Z"), 4096)
+	slot := BuildUnifiedTrailerSlot(tr, "", UnifiedTrailerSlotSize)
+	if len(slot) != UnifiedTrailerSlotSize {
+		t.Fatalf("slot must be exactly %d bytes, got %d", UnifiedTrailerSlotSize, len(slot))
+	}
+	msg := append(append([]byte(nil), fileBytes...), slot...)
+
+	got, err := DecodeBatchTrailerFromBytes(msg, "")
+	if err != nil {
+		t.Fatalf("DecodeBatchTrailerFromBytes: %v", err)
+	}
+	if len(got.Files) != 1 || got.Files[0].Path != "/movies/big.mkv" || got.Files[0].Size != 4096 || got.Files[0].SHA256 != "cafe" {
+		t.Fatalf("unexpected trailer: %+v", got.Files)
+	}
+
+	// Encrypted trailer variant must not leak the path and must decode with the key.
+	encSlot := BuildUnifiedTrailerSlot(tr, "slot-key", UnifiedTrailerSlotSize)
+	if bytes.Contains(encSlot, []byte("/movies/big.mkv")) {
+		t.Fatalf("encrypted trailer slot leaked plaintext path")
+	}
+	encMsg := append(append([]byte(nil), fileBytes...), encSlot...)
+	if _, err := DecodeBatchTrailerFromBytes(encMsg, "wrong-key"); err == nil {
+		t.Fatalf("expected error with wrong key")
+	}
+	gotEnc, err := DecodeBatchTrailerFromBytes(encMsg, "slot-key")
+	if err != nil {
+		t.Fatalf("DecodeBatchTrailerFromBytes encrypted: %v", err)
+	}
+	if len(gotEnc.Files) != 1 || gotEnc.Files[0].Path != "/movies/big.mkv" {
+		t.Fatalf("unexpected encrypted trailer: %+v", gotEnc.Files)
+	}
+}
+
+// --- Recovery --------------------------------------------------------------
+
+func TestApplyTrailerEntryBuildsTree(t *testing.T) {
+	root := &Node{Name: "/", IsDir: true, Children: make(map[string]*Node)}
+	entries := []BatchTrailerEntry{
+		{Path: "/docs/report.pdf", Offset: 100, Size: 200, PlainSize: 200, SHA256: "aa", ModTime: 1735500000},
+		{Path: "/docs/2025/tax.xlsx", Offset: 300, Size: 50, PlainSize: 50, SHA256: "bb", ModTime: 1735500010, Encrypted: true},
+		{Path: "/root.txt", Offset: 350, Size: 10, PlainSize: 10, ModTime: 1735500020},
+	}
+	for _, e := range entries {
+		if err := applyTrailerEntry(root, 77, e); err != nil {
+			t.Fatalf("applyTrailerEntry %s: %v", e.Path, err)
+		}
+	}
+
+	if n, ok := root.Children["docs"]; !ok || !n.IsDir {
+		t.Fatalf("docs dir missing")
+	} else if _, ok := n.Children["2025"]; !ok {
+		t.Fatalf("docs/2025 dir missing")
+	}
+	if n := root.Children["docs"].Children["report.pdf"]; n == nil || n.Size != 200 ||
+		len(n.Parts) != 1 || n.Parts[0].MessageID != 77 || n.Parts[0].Offset != 100 {
+		t.Fatalf("unexpected report.pdf node: %+v", n)
+	}
+	if n := root.Children["docs"].Children["2025"].Children["tax.xlsx"]; n == nil || !n.Encrypted || n.EncSize != 50 {
+		t.Fatalf("unexpected tax.xlsx node: %+v", n)
+	}
+	if n := root.Children["root.txt"]; n == nil || n.Size != 10 {
+		t.Fatalf("unexpected root.txt node: %+v", n)
+	}
+
+	// Invalid entries must be rejected.
+	if err := applyTrailerEntry(root, 77, BatchTrailerEntry{Path: "/"}); err == nil {
+		t.Fatalf("expected error for root path entry")
+	}
+	if err := applyTrailerEntry(root, 77, BatchTrailerEntry{Path: "/docs/x/y", Size: -1}); err == nil {
+		t.Fatalf("expected error for negative size entry")
 	}
 }
