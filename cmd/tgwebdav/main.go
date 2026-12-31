@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -37,6 +38,8 @@ func main() {
 	recoverLimit := flag.Int("recover-limit", 500, "how many recent channel messages to scan in -recover mode")
 	dedup := flag.String("dedup", "", "enable/disable content deduplication (true/false, default from config)")
 	gcMode := flag.String("gc-mode", "", "batch GC mode: compact (default) or lazy (never repack partially dead batches)")
+	trash := flag.String("trash", "", "enable/disable the recycle bin (true/false, default from config)")
+	livetest := flag.Bool("livetest", false, "run an end-to-end self-test against the configured Telegram channel and exit")
 	flag.Parse()
 
 	cfg := config.Default()
@@ -94,6 +97,12 @@ func main() {
 	if *gcMode != "" {
 		cfg.BatchGCMode = *gcMode
 	}
+	if *trash == "true" || *trash == "1" || *trash == "yes" {
+		cfg.TrashEnabled = true
+	}
+	if *trash == "false" || *trash == "0" || *trash == "no" {
+		cfg.TrashEnabled = false
+	}
 
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("invalid config: %v", err)
@@ -133,22 +142,37 @@ func main() {
 	}
 
 	fs, err := vfs.New(store, cfg.DataDir, vfs.Options{
-		EncryptionKey:    effectiveEncKey,
-		ReadOnly:         cfg.ReadOnly,
-		SyncMetaToTG:     cfg.SyncMetaToTG,
-		BatchEnabled:     cfg.BatchEnabled,
-		BatchSyncCommit:  cfg.BatchSyncCommit,
-		BatchMaxFileMB:   cfg.BatchMaxFileMB,
-		BatchMaxSizeMB:   cfg.BatchMaxSizeMB,
-		BatchIdleSec:     cfg.BatchIdleSec,
-		BatchGCRatio:     cfg.BatchGCRatio,
-		BatchGCMinDeadMB: cfg.BatchGCMinDeadMB,
-		BatchGCMode:      cfg.BatchGCMode,
-		DedupEnabled:     cfg.DedupEnabled,
-		UnifiedBatching:  cfg.UnifiedBatching,
+		EncryptionKey:        effectiveEncKey,
+		ReadOnly:             cfg.ReadOnly,
+		SyncMetaToTG:         cfg.SyncMetaToTG,
+		BatchEnabled:         cfg.BatchEnabled,
+		BatchSyncCommit:      cfg.BatchSyncCommit,
+		BatchMaxFileMB:       cfg.BatchMaxFileMB,
+		BatchMaxSizeMB:       cfg.BatchMaxSizeMB,
+		BatchIdleSec:         cfg.BatchIdleSec,
+		BatchGCRatio:         cfg.BatchGCRatio,
+		BatchGCMinDeadMB:     cfg.BatchGCMinDeadMB,
+		BatchGCMode:          cfg.BatchGCMode,
+		DedupEnabled:         cfg.DedupEnabled,
+		Argon2:               cfg.Argon2Params(),
+		EncryptLocalMetadata: cfg.EncryptLocalMetadata,
+		TrashEnabled:         cfg.TrashEnabled,
+		TrashDir:             cfg.TrashDir,
+		TrashMaxAgeDays:      cfg.TrashMaxAgeDays,
+		TrashMaxSizeMB:       cfg.TrashMaxSizeMB,
 	})
 	if err != nil {
 		log.Fatalf("init vfs: %v", err)
+	}
+
+	if *livetest {
+		err := store.Run(ctx, func(ctx context.Context) error {
+			return fs.LiveSelfTest(ctx)
+		})
+		if err != nil {
+			log.Fatalf("[livetest] FAILED: %v", err)
+		}
+		return
 	}
 
 	if *recoverMode {
@@ -167,8 +191,9 @@ func main() {
 	}
 
 	err = store.Run(ctx, func(ctx context.Context) error {
-		// Start single background GC worker for batch compaction.
+		// Start single background GC worker for batch compaction and the recycle-bin sweeper.
 		fs.StartGCWorker(ctx)
+		fs.StartTrashSweeper(ctx)
 
 		// If starting without a local metadata.json, try restoring automatically from Telegram channel.
 		if !fs.HadLocalMetadata() && cfg.SyncMetaToTG {
@@ -204,7 +229,7 @@ func main() {
 						if err := fs.BackupMetadataToTG(ctx, false); err != nil {
 							log.Printf("[meta-sync] error: %v", err)
 						}
-				}
+					}
 				}
 			}()
 		}
@@ -223,7 +248,7 @@ func main() {
 		go func() {
 			encStatus := "off"
 			if effectiveEncKey != "" {
-				encStatus = "AES-256-GCM"
+				encStatus = "on"
 			}
 			authStatus := "off"
 			if cfg.WebDAVUser != "" || cfg.WebDAVPass != "" {
@@ -249,9 +274,21 @@ func main() {
 			if cfg.ReadOnly {
 				roStatus = ", read_only=true"
 			}
-			log.Printf("[tgwebdav] listening on %s://%s (channel=%d, bots=%d, cache=%dMB, batch=%s, unified=%t, dedup=%s, gc=%s, encryption=%s, auth=%s%s)",
+			if effectiveEncKey != "" {
+				p := cfg.Argon2Params()
+				metaDisk := "plain"
+				if cfg.EncryptLocalMetadata {
+					metaDisk = "encrypted"
+				}
+				encStatus = fmt.Sprintf("on (argon2id %dMiB/%d, metadata on disk %s)", p.MemKB/1024, p.Time, metaDisk)
+			}
+			trashStatus := "off"
+			if cfg.TrashEnabled {
+				trashStatus = "on (/" + cfg.TrashDir + ")"
+			}
+			log.Printf("[tgwebdav] listening on %s://%s (channel=%d, bots=%d, cache=%dMB, batch=%s, dedup=%s, gc=%s, trash=%s, encryption=%s, auth=%s%s)",
 				scheme, cfg.ListenAddr, cfg.ChannelID(), store.BotCount(), cfg.ReadCacheMB, batchStatus,
-				cfg.UnifiedBatching, dedupStatus, cfg.BatchGCMode, encStatus, authStatus, roStatus)
+				dedupStatus, cfg.BatchGCMode, trashStatus, encStatus, authStatus, roStatus)
 
 			var serveErr error
 			if cfg.TLSCert != "" && cfg.TLSKey != "" {

@@ -160,16 +160,33 @@ func (h *sftpHandler) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 	if err != nil {
 		return nil, err
 	}
+	if ra, ok := f.(interface {
+		ReadAt(p []byte, off int64) (int, error)
+	}); ok {
+		return &vfsReaderAt{f: f, parallel: ra}, nil
+	}
 	return &vfsReaderAt{f: f}, nil
 }
 
 func (h *sftpHandler) Filewrite(r *sftp.Request) (io.WriterAt, error) {
-	f, err := h.fs.OpenFile(r.Context(), r.Filepath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	ctx := r.Context()
+	// Some clients announce the final size when opening the file for writing. It is a
+	// hint, not a guarantee, so it only enables the small-file (batching) path and is
+	// never used to validate how much was actually written.
+	if r.AttrFlags().Size {
+		if st := r.Attributes(); st != nil && st.Size <= sftpSizeHintMax {
+			ctx = vfs.WithSizeHint(ctx, int64(st.Size))
+		}
+	}
+	f, err := h.fs.OpenFile(ctx, r.Filepath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return nil, err
 	}
 	return &vfsWriterAt{f: f}, nil
 }
+
+// sftpSizeHintMax bounds the size hint taken from an SFTP open request.
+const sftpSizeHintMax = 16 * 1024 * 1024
 
 func (h *sftpHandler) Filecmd(r *sftp.Request) error {
 	ctx := r.Context()
@@ -226,6 +243,12 @@ func (l listerAt) ListAt(dst []os.FileInfo, offset int64) (int, error) {
 }
 
 type vfsReaderAt struct {
+	// parallel, when available, serves reads at independent offsets concurrently
+	// (pkg/sftp runs up to 8 requests per session in parallel; a shared Seek/Read
+	// handle would serialize them behind one network fetch at a time).
+	parallel interface {
+		ReadAt(p []byte, off int64) (int, error)
+	}
 	mu sync.Mutex
 	f  interface {
 		io.ReadSeeker
@@ -234,6 +257,9 @@ type vfsReaderAt struct {
 }
 
 func (v *vfsReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if v.parallel != nil {
+		return v.parallel.ReadAt(p, off)
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if _, err := v.f.Seek(off, io.SeekStart); err != nil {
@@ -243,6 +269,9 @@ func (v *vfsReaderAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (v *vfsReaderAt) Close() error {
+	if c, ok := v.parallel.(io.Closer); ok {
+		return c.Close()
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.f.Close()

@@ -7,12 +7,15 @@ import (
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/hkdf"
 )
 
 const (
@@ -22,7 +25,11 @@ const (
 	MagicV2 = "TGWDENC2"
 	// MagicV3 identifies Argon2id chunked AES-256-GCM files with KDF params embedded in the header.
 	MagicV3 = "TGWDENC3"
-	// Magic is the current default format magic (all new writes use TGWDENC3).
+	// MagicV4 identifies envelope-encrypted files: a random master key (wrapped by an
+	// Argon2id-derived key) protects per-file keys, so Argon2id runs once per process
+	// instead of once per file.
+	MagicV4 = "TGWDENC4"
+	// Magic is the legacy default format magic (package-level helpers still write TGWDENC3).
 	Magic = MagicV3
 
 	// SaltSize is the length of the per-file KDF salt.
@@ -34,11 +41,18 @@ const (
 	// PlainChunkSize is the plaintext size per chunk (1 MiB).
 	// Fixed-size chunks allow O(1) random-access / Range reads on encrypted files.
 	PlainChunkSize = 1024 * 1024
-	// HeaderSize is the header size of the current v3 format:
+	// HeaderSize is the header size of the v3 format:
 	// magic(8) + salt(16) + kdfTime(4) + kdfMemKB(4) + kdfThreads(1) + reserved(3).
 	HeaderSize = 8 + SaltSize + 12
 	// HeaderSizeLegacy is the v1/v2 header size (magic + salt, no embedded KDF params).
 	HeaderSizeLegacy = 8 + SaltSize
+	// WrapHeaderSize is the size of the v4 key-wrap header shared by every file written
+	// by one master key: magic(8) + kdf salt(16) + kdf params(12) + wrap nonce(12) + wrapped master key(48).
+	WrapHeaderSize = HeaderSize + NonceSize + 32 + TagSize
+	// HeaderSizeV4 is the full v4 file header: wrap header + per-file key salt(16).
+	HeaderSizeV4 = WrapHeaderSize + SaltSize
+	// MaxHeaderSize is the largest supported header; read this many bytes to detect any version.
+	MaxHeaderSize = HeaderSizeV4
 	// FrameOverhead is nonce + tag added to each chunk.
 	FrameOverhead = NonceSize + TagSize
 	// FullEncChunkSize is the exact encoded size of a full 1 MiB plaintext chunk.
@@ -53,7 +67,55 @@ const (
 
 	// pbkdf2Iterations is the (legacy, v1 only) PBKDF2-SHA256 iteration count.
 	pbkdf2Iterations = 100_000
+
+	// Limits for user-configurable Argon2id parameters.
+	minArgon2MemKB = 8 * 1024
+	maxArgon2MemKB = 4 * 1024 * 1024 // 4 GiB
+	maxArgon2Time  = 64
+	maxArgon2Thr   = 64
+
+	wrapAAD     = "tgfs-key-wrap-v4"
+	fileKeyInfo = "tgfs-file-key-v4"
 )
+
+// Params holds the Argon2id cost parameters used when wrapping the master key.
+type Params struct {
+	Time    uint32 // passes
+	MemKB   uint32 // memory in KiB
+	Threads uint8
+}
+
+// DefaultParams returns the built-in Argon2id parameters (32 MiB / 2 passes / 2 threads).
+func DefaultParams() Params {
+	return Params{Time: Argon2Time, MemKB: Argon2MemoryKB, Threads: Argon2Threads}
+}
+
+// Normalized fills zero fields with defaults and clamps everything to safe limits.
+func (p Params) Normalized() Params {
+	d := DefaultParams()
+	if p.Time == 0 {
+		p.Time = d.Time
+	}
+	if p.MemKB == 0 {
+		p.MemKB = d.MemKB
+	}
+	if p.Threads == 0 {
+		p.Threads = d.Threads
+	}
+	if p.Time > maxArgon2Time {
+		p.Time = maxArgon2Time
+	}
+	if p.MemKB < minArgon2MemKB {
+		p.MemKB = minArgon2MemKB
+	}
+	if p.MemKB > maxArgon2MemKB {
+		p.MemKB = maxArgon2MemKB
+	}
+	if p.Threads > maxArgon2Thr {
+		p.Threads = maxArgon2Thr
+	}
+	return p
+}
 
 var (
 	// ErrBadMagic indicates the stream is not in a recognized TGWDENC format.
@@ -65,7 +127,8 @@ var (
 // HeaderInfo describes a parsed TGWDENC header of any supported version.
 type HeaderInfo struct {
 	Version    int
-	Salt       []byte
+	Salt       []byte // KDF salt (all versions); for v4 it is followed by FileSalt.
+	FileSalt   []byte // v4 only: HKDF salt deriving this file's key from the master key.
 	KDFTime    uint32
 	KDFMemKB   uint32
 	KDFThreads uint8
@@ -73,31 +136,45 @@ type HeaderInfo struct {
 }
 
 func headerSizeFor(version int) int {
+	if version == 4 {
+		return HeaderSizeV4
+	}
 	if version == 3 {
 		return HeaderSize
 	}
 	return HeaderSizeLegacy
 }
 
-// IsEncryptedHeader returns true if data starts with a recognized TGWDENC header (v1, v2 or v3).
+// IsEncryptedHeader returns true if data starts with a recognized TGWDENC header (v1-v4).
 func IsEncryptedHeader(data []byte) bool {
 	if len(data) < HeaderSizeLegacy {
 		return false
 	}
 	switch string(data[:8]) {
-	case MagicV3, MagicV2, MagicV1:
+	case MagicV4, MagicV3, MagicV2, MagicV1:
 		return true
 	}
 	return false
 }
 
-// ParseHeader validates a TGWDENC1/2/3 header and returns its info (including embedded KDF params for v3).
+// ParseHeader validates a TGWDENC1/2/3/4 header and returns its info (including embedded KDF params).
 func ParseHeader(header []byte) (HeaderInfo, error) {
 	if len(header) < HeaderSizeLegacy {
 		return HeaderInfo{}, ErrBadMagic
 	}
 	hi := HeaderInfo{}
 	switch string(header[:8]) {
+	case MagicV4:
+		if len(header) < HeaderSizeV4 {
+			return HeaderInfo{}, ErrBadMagic
+		}
+		hi.Version = 4
+		hi.Salt = append([]byte(nil), header[8:24]...)
+		hi.KDFTime = binary.BigEndian.Uint32(header[24:28])
+		hi.KDFMemKB = binary.BigEndian.Uint32(header[28:32])
+		hi.KDFThreads = header[32]
+		hi.FileSalt = append([]byte(nil), header[WrapHeaderSize:HeaderSizeV4]...)
+		hi.HeaderSize = HeaderSizeV4
 	case MagicV3:
 		if len(header) < HeaderSize {
 			return HeaderInfo{}, ErrBadMagic
@@ -223,6 +300,9 @@ func chunkAAD(version int, chunkIdx uint64) []byte {
 	if version == 3 {
 		magic = MagicV3
 	}
+	if version == 4 {
+		magic = MagicV4
+	}
 	var aad [16]byte
 	copy(aad[:8], magic)
 	binary.BigEndian.PutUint64(aad[8:], chunkIdx)
@@ -309,16 +389,41 @@ func DecryptChunkWithAEAD(aead cipher.AEAD, version int, chunkIdx uint64, framed
 	return plain, nil
 }
 
-// DecryptAll decrypts a complete in-memory TGWDENC1/v2/v3 buffer.
+// DecryptAll decrypts a complete in-memory buffer in any format using only the
+// passphrase (legacy helper; every call runs Argon2id once).
 func DecryptAll(data []byte, passphrase string) ([]byte, error) {
-	hi, err := ParseHeader(data)
+	hi, err := ParseHeader(headerPrefix(data))
 	if err != nil {
 		return nil, err
 	}
-	aead, err := NewAEADFromHeader(passphrase, hi)
+	if hi.Version == 4 {
+		return nil, fmt.Errorf("TGWDENC4 data requires a Cipher")
+	}
+	key, err := deriveKey(passphrase, hi)
 	if err != nil {
 		return nil, err
 	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	return decryptChunks(aead, hi, data)
+}
+
+// headerPrefix returns the leading bytes needed to parse any supported header version.
+func headerPrefix(data []byte) []byte {
+	n := MaxHeaderSize
+	if len(data) < n {
+		n = len(data)
+	}
+	return data[:n]
+}
+
+func decryptChunks(aead cipher.AEAD, hi HeaderInfo, data []byte) ([]byte, error) {
 	var plain bytes.Buffer
 	off := int64(hi.HeaderSize)
 	var chunkIdx uint64
@@ -336,4 +441,283 @@ func DecryptAll(data []byte, passphrase string) ([]byte, error) {
 		chunkIdx++
 	}
 	return plain.Bytes(), nil
+}
+
+// ---------------------------------------------------------------------------
+// Envelope encryption (TGWDENC4)
+// ---------------------------------------------------------------------------
+
+// Cipher is a process-wide encryption context implementing envelope encryption:
+//
+//	passphrase --Argon2id(configured params)--> KEK --unwraps--> master key
+//	master key + per-file random salt --HKDF--> file key --AES-256-GCM--> file chunks
+//
+// The wrapped master key is stored inside every file header (and in metadata.json), so
+// files stay self-contained and recoverable from the passphrase alone, while Argon2id
+// runs only once per distinct wrap header instead of once per file.
+type Cipher struct {
+	passphrase string
+	params     Params
+
+	mu      sync.Mutex
+	masters map[string][]byte // wrap header (96 bytes) -> master key
+	current []byte            // wrap header used for newly written files
+}
+
+// NewCipher creates a fresh random master key wrapped with the passphrase-derived key.
+func NewCipher(passphrase string, p Params) (*Cipher, error) {
+	if passphrase == "" {
+		return nil, errors.New("encryption passphrase is empty")
+	}
+	c := &Cipher{passphrase: passphrase, params: p.Normalized(), masters: make(map[string][]byte)}
+	master := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, master); err != nil {
+		return nil, fmt.Errorf("generate master key: %w", err)
+	}
+	wrap, err := c.buildWrap(master)
+	if err != nil {
+		return nil, err
+	}
+	c.masters[string(wrap)] = master
+	c.current = wrap
+	return c, nil
+}
+
+// buildWrap wraps master under a fresh KEK and returns the 96-byte wrap header.
+func (c *Cipher) buildWrap(master []byte) ([]byte, error) {
+	salt := make([]byte, SaltSize)
+	nonce := make([]byte, NonceSize)
+	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		return nil, fmt.Errorf("generate salt: %w", err)
+	}
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, fmt.Errorf("generate nonce: %w", err)
+	}
+	kek := argon2.IDKey([]byte(c.passphrase), salt, c.params.Time, c.params.MemKB, c.params.Threads, 32)
+	block, err := aes.NewCipher(kek)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	wrapped := gcm.Seal(nil, nonce, master, []byte(wrapAAD))
+
+	hdr := make([]byte, 0, WrapHeaderSize)
+	hdr = append(hdr, MagicV4...)
+	hdr = append(hdr, salt...)
+	hdr = binary.BigEndian.AppendUint32(hdr, c.params.Time)
+	hdr = append(hdr, byte(0), byte(0), byte(0), byte(0))
+	binary.BigEndian.PutUint32(hdr[len(hdr)-4:], c.params.MemKB)
+	hdr = append(hdr, c.params.Threads, 0, 0, 0)
+	hdr = append(hdr, nonce...)
+	hdr = append(hdr, wrapped...)
+	return hdr, nil
+}
+
+// Params returns the Argon2id parameters in effect for new files.
+func (c *Cipher) Params() Params { return c.params }
+
+// WrapHeader returns the base64 wrap header used for new files (persist it in metadata).
+func (c *Cipher) WrapHeader() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return base64.StdEncoding.EncodeToString(c.current)
+}
+
+// AdoptWrap restores a persisted wrap header. It verifies that the passphrase can
+// unwrap it and returns the header to persist: empty when unchanged, otherwise a
+// re-wrapped header (same master key) using the currently configured parameters.
+func (c *Cipher) AdoptWrap(b64 string) (persist string, err error) {
+	raw, derr := base64.StdEncoding.DecodeString(b64)
+	if derr != nil || len(raw) != WrapHeaderSize || string(raw[:8]) != MagicV4 {
+		return "", fmt.Errorf("invalid key_wrap in metadata")
+	}
+	master, err := c.masterFor(raw)
+	if err != nil {
+		return "", fmt.Errorf("stored key_wrap cannot be opened with this encryption key: %w", err)
+	}
+	c.mu.Lock()
+	c.current = append([]byte(nil), raw...)
+	c.mu.Unlock()
+
+	sameParams := binary.BigEndian.Uint32(raw[24:28]) == c.params.Time &&
+		binary.BigEndian.Uint32(raw[28:32]) == c.params.MemKB && raw[32] == c.params.Threads
+	if sameParams {
+		return "", nil
+	}
+	rewrapped, err := c.buildWrap(master)
+	if err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	c.masters[string(rewrapped)] = master
+	c.current = rewrapped
+	c.mu.Unlock()
+	return base64.StdEncoding.EncodeToString(rewrapped), nil
+}
+
+// masterFor returns the master key for a wrap header, unwrapping it with the passphrase
+// (one Argon2id run) the first time this process sees that header.
+func (c *Cipher) masterFor(wrap []byte) ([]byte, error) {
+	c.mu.Lock()
+	master := c.masters[string(wrap)]
+	c.mu.Unlock()
+	if master != nil {
+		return master, nil
+	}
+
+	passes := binary.BigEndian.Uint32(wrap[24:28])
+	memKB := binary.BigEndian.Uint32(wrap[28:32])
+	threads := wrap[32]
+	if passes == 0 || memKB == 0 || threads == 0 {
+		return nil, fmt.Errorf("%w: invalid embedded KDF params", ErrBadMagic)
+	}
+	kek := argon2.IDKey([]byte(c.passphrase), wrap[8:24], passes, memKB, threads, 32)
+	block, err := aes.NewCipher(kek)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	master, err = gcm.Open(nil, wrap[36:48], wrap[48:WrapHeaderSize], []byte(wrapAAD))
+	if err != nil {
+		return nil, fmt.Errorf("%w: wrong passphrase or corrupted key wrap", ErrAuthFailed)
+	}
+
+	c.mu.Lock()
+	c.masters[string(wrap)] = master
+	c.mu.Unlock()
+	return master, nil
+}
+
+func fileKey(master, fileSalt []byte) ([]byte, error) {
+	out := make([]byte, 32)
+	if _, err := io.ReadFull(hkdf.New(sha256.New, master, fileSalt, []byte(fileKeyInfo)), out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// FileAEAD builds the chunk cipher for a file whose leading bytes are header.
+// v4 files reuse the cached master key; legacy v1-v3 files derive from the passphrase.
+func (c *Cipher) FileAEAD(header []byte) (cipher.AEAD, HeaderInfo, error) {
+	hi, err := ParseHeader(headerPrefix(header))
+	if err != nil {
+		return nil, HeaderInfo{}, err
+	}
+	var key []byte
+	if hi.Version == 4 {
+		var master []byte
+		master, err = c.masterFor(header[:WrapHeaderSize])
+		if err == nil {
+			key, err = fileKey(master, hi.FileSalt)
+		}
+	} else {
+		key, err = deriveKey(c.passphrase, hi)
+	}
+	if err != nil {
+		return nil, HeaderInfo{}, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, HeaderInfo{}, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, HeaderInfo{}, err
+	}
+	return aead, hi, nil
+}
+
+// EncryptedSize returns the exact encoded length of a plaintext file in the v4 format.
+func (c *Cipher) EncryptedSize(plainSize int64) int64 {
+	return encryptedSizeFor(plainSize, HeaderSizeV4)
+}
+
+// EncryptStream encrypts src into dst using the v4 format (cached master key, one HKDF call).
+func (c *Cipher) EncryptStream(dst io.Writer, src io.Reader) (plainSize int64, encSize int64, err error) {
+	c.mu.Lock()
+	wrap := append([]byte(nil), c.current...)
+	c.mu.Unlock()
+
+	fileSalt := make([]byte, SaltSize)
+	if _, err := io.ReadFull(rand.Reader, fileSalt); err != nil {
+		return 0, 0, fmt.Errorf("generate file salt: %w", err)
+	}
+	master, err := c.masterFor(wrap)
+	if err != nil {
+		return 0, 0, err
+	}
+	key, err := fileKey(master, fileSalt)
+	if err != nil {
+		return 0, 0, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return 0, 0, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	n, err := dst.Write(append(wrap, fileSalt...))
+	if err != nil {
+		return 0, 0, fmt.Errorf("write header: %w", err)
+	}
+	encSize += int64(n)
+
+	buf := make([]byte, PlainChunkSize)
+	nonce := make([]byte, NonceSize)
+	var chunkIdx uint64
+	for {
+		nr, rerr := io.ReadFull(src, buf)
+		if nr > 0 {
+			plainSize += int64(nr)
+			if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+				return 0, 0, fmt.Errorf("generate nonce: %w", err)
+			}
+			ct := aead.Seal(nil, nonce, buf[:nr], chunkAAD(4, chunkIdx))
+			if _, err := dst.Write(nonce); err != nil {
+				return 0, 0, err
+			}
+			if _, err := dst.Write(ct); err != nil {
+				return 0, 0, err
+			}
+			encSize += int64(len(nonce) + len(ct))
+			chunkIdx++
+		}
+		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+			break
+		}
+		if rerr != nil {
+			return 0, 0, rerr
+		}
+	}
+	return plainSize, encSize, nil
+}
+
+// EncryptBytes encrypts an in-memory buffer in the v4 format.
+func (c *Cipher) EncryptBytes(plain []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	if _, _, err := c.EncryptStream(&buf, bytes.NewReader(plain)); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// DecryptBytes decrypts an in-memory buffer in any supported format (v1-v4).
+func (c *Cipher) DecryptBytes(data []byte) ([]byte, error) {
+	if !IsEncryptedHeader(data) {
+		return nil, ErrBadMagic
+	}
+	aead, hi, err := c.FileAEAD(data)
+	if err != nil {
+		return nil, err
+	}
+	return decryptChunks(aead, hi, data)
 }

@@ -6,6 +6,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	tgcrypto "tgwebdav/internal/crypto"
 )
 
 // Config holds runtime configuration for tgwebdav.
@@ -40,29 +42,46 @@ type Config struct {
 	BatchGCMinDeadMB    int      `json:"batch_gc_min_dead_mb"`
 	BatchGCMode         string   `json:"batch_gc_mode,omitempty"`
 	DedupEnabled        bool     `json:"dedup_enabled"`
-	UnifiedBatching     bool     `json:"unified_batching"`
+	// Argon2id cost for the encryption key wrap (stored inside every encrypted file).
+	Argon2MemoryMB int `json:"argon2_memory_mb"`
+	Argon2Time     int `json:"argon2_time"`
+	Argon2Threads  int `json:"argon2_threads"`
+	// EncryptLocalMetadata keeps metadata.json encrypted on disk when a key is set.
+	EncryptLocalMetadata bool `json:"encrypt_local_metadata"`
+	// Recycle bin.
+	TrashEnabled    bool   `json:"trash_enabled"`
+	TrashDir        string `json:"trash_dir,omitempty"`
+	TrashMaxAgeDays int    `json:"trash_max_age_days"`
+	TrashMaxSizeMB  int    `json:"trash_max_size_mb"`
 }
 
 // Default returns sensible defaults.
 func Default() Config {
 	return Config{
-		ListenAddr:          ":8080",
-		DataDir:             "./data",
-		UploadThreads:       4,
-		ReadCacheMB:         32,
-		ReadOnly:            false,
-		SyncMetaToTG:        true,
-		MetaSyncIntervalMin: 5,
-		BatchEnabled:        true,
-		BatchSyncCommit:     false,
-		BatchMaxFileMB:      16,
-		BatchMaxSizeMB:      256,
-		BatchIdleSec:        8,
-		BatchGCRatio:        0.85,
-		BatchGCMinDeadMB:    32,
-		BatchGCMode:         "compact",
-		DedupEnabled:        true,
-		UnifiedBatching:     true,
+		ListenAddr:           ":8080",
+		DataDir:              "./data",
+		UploadThreads:        4,
+		ReadCacheMB:          32,
+		ReadOnly:             false,
+		SyncMetaToTG:         true,
+		MetaSyncIntervalMin:  5,
+		BatchEnabled:         true,
+		BatchSyncCommit:      false,
+		BatchMaxFileMB:       16,
+		BatchMaxSizeMB:       256,
+		BatchIdleSec:         8,
+		BatchGCRatio:         0.85,
+		BatchGCMinDeadMB:     32,
+		BatchGCMode:          "compact",
+		DedupEnabled:         true,
+		Argon2MemoryMB:       32,
+		Argon2Time:           2,
+		Argon2Threads:        2,
+		EncryptLocalMetadata: true,
+		TrashEnabled:         true,
+		TrashDir:             ".trash",
+		TrashMaxAgeDays:      7,
+		TrashMaxSizeMB:       0,
 	}
 }
 
@@ -93,7 +112,9 @@ func (c *Config) ApplyEnv() {
 		c.BotToken = strings.TrimSpace(v)
 	}
 	if v := os.Getenv("TG_BOT_TOKENS"); v != "" {
-		parts := strings.Split(v, ",")
+		parts := strings.FieldsFunc(v, func(r rune) bool {
+			return r == ',' || r == '|' || r == ';' || r == '\n' || r == '\r' || r == ' ' || r == '\t'
+		})
 		var tokens []string
 		for _, p := range parts {
 			if t := strings.TrimSpace(p); t != "" {
@@ -158,12 +179,49 @@ func (c *Config) ApplyEnv() {
 	if v := os.Getenv("DEDUP_ENABLED"); v != "" {
 		c.DedupEnabled = strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
 	}
-	if v := os.Getenv("UNIFIED_BATCHING"); v != "" {
-		c.UnifiedBatching = strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
-	}
 	if v := os.Getenv("BATCH_GC_MODE"); v != "" {
 		c.BatchGCMode = strings.TrimSpace(v)
 	}
+	if v := os.Getenv("ARGON2_MEMORY_MB"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			c.Argon2MemoryMB = n
+		}
+	}
+	if v := os.Getenv("ARGON2_TIME"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			c.Argon2Time = n
+		}
+	}
+	if v := os.Getenv("ARGON2_THREADS"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			c.Argon2Threads = n
+		}
+	}
+	if v := os.Getenv("ENCRYPT_LOCAL_METADATA"); v != "" {
+		c.EncryptLocalMetadata = strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
+	}
+	if v := os.Getenv("TRASH_ENABLED"); v != "" {
+		c.TrashEnabled = strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
+	}
+	if v := os.Getenv("TRASH_MAX_AGE_DAYS"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			c.TrashMaxAgeDays = n
+		}
+	}
+	if v := os.Getenv("TRASH_MAX_SIZE_MB"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			c.TrashMaxSizeMB = n
+		}
+	}
+}
+
+// Argon2Params returns the normalized Argon2id cost parameters.
+func (c Config) Argon2Params() tgcrypto.Params {
+	return tgcrypto.Params{
+		Time:    uint32(c.Argon2Time),
+		MemKB:   uint32(c.Argon2MemoryMB) * 1024,
+		Threads: uint8(c.Argon2Threads),
+	}.Normalized()
 }
 
 // EffectiveEncryptionKey resolves encryption key from encryption_key_file (if set) or encryption_key.
@@ -204,7 +262,7 @@ func (c Config) AllBotTokens() []string {
 	return out
 }
 
-// ChannelID converts either Bot API supergroup/channel format (-1003407006535 or old short -100123456)
+// ChannelID converts either Bot API supergroup/channel format (-1003407006535 or old short -10012345)
 // or raw MTProto channel ID (3407006535) into a positive MTProto ChannelID.
 func (c Config) ChannelID() int64 {
 	if c.ChatID == 0 {
@@ -271,6 +329,33 @@ func (c *Config) Validate() error {
 	}
 	if c.BatchGCMode != "lazy" && c.BatchGCMode != "compact" {
 		c.BatchGCMode = "compact"
+	}
+	if c.Argon2MemoryMB <= 0 {
+		c.Argon2MemoryMB = 32
+	}
+	if c.Argon2MemoryMB > 4096 {
+		c.Argon2MemoryMB = 4096
+	}
+	if c.Argon2Time <= 0 {
+		c.Argon2Time = 2
+	}
+	if c.Argon2Time > 64 {
+		c.Argon2Time = 64
+	}
+	if c.Argon2Threads <= 0 {
+		c.Argon2Threads = 2
+	}
+	if c.Argon2Threads > 64 {
+		c.Argon2Threads = 64
+	}
+	if c.TrashDir == "" {
+		c.TrashDir = ".trash"
+	}
+	if c.TrashMaxAgeDays < 0 {
+		c.TrashMaxAgeDays = 0
+	}
+	if c.TrashMaxSizeMB < 0 {
+		c.TrashMaxSizeMB = 0
 	}
 	if c.SFTPUser == "" {
 		c.SFTPUser = c.WebDAVUser
