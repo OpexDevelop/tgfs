@@ -43,7 +43,8 @@ func expectedSizeFromCtx(ctx context.Context) int64 {
 	return -1
 }
 
-// Options configures VFS behavior including small-file batching, GC, encryption and read-only mode.
+// Options configures VFS behavior including small-file batching, GC, deduplication,
+// unified single-file batches, encryption and read-only mode.
 type Options struct {
 	EncryptionKey    string
 	ReadOnly         bool
@@ -55,18 +56,33 @@ type Options struct {
 	BatchIdleSec     int
 	BatchGCRatio     float64
 	BatchGCMinDeadMB int
+	// BatchGCMode controls what happens with partially dead batches:
+//   "compact" (default) repacks live slices into a fresh pack when the ratio
+//   threshold is reached; "lazy" never repacks (dead bytes stay in the pack until
+//   all its files are deleted, minimizing upload bandwidth usage).
+	BatchGCMode string
+	// DedupEnabled reuses Telegram parts of an identical (same SHA256, size and
+	// encryption state) existing file instead of uploading again.
+	DedupEnabled bool
+	// UnifiedBatching stores every file that fits a single Telegram message as a
+	// "batch of one" with a self-describing TGWDBAT1 trailer slot, unifying the
+	// write/read/GC paths and making files recoverable via -recover.
+	UnifiedBatching bool
 }
 
 // FSStats reports filesystem and batch metrics for /healthz.
 type FSStats struct {
-	Files         int     `json:"files"`
-	Dirs          int     `json:"dirs"`
-	TotalBytes    int64   `json:"total_bytes"`
-	Batches       int     `json:"batches"`
-	BatchDeadMB   float64 `json:"batch_dead_mb"`
-	ActiveReaders int     `json:"active_readers"`
-	ReadOnly      bool    `json:"read_only"`
-	Encrypted     bool    `json:"encrypted"`
+	Files           int     `json:"files"`
+	Dirs            int     `json:"dirs"`
+	TotalBytes      int64   `json:"total_bytes"`
+	Batches         int     `json:"batches"`
+	BatchDeadMB     float64 `json:"batch_dead_mb"`
+	ActiveReaders   int     `json:"active_readers"`
+	ActiveBatches   int     `json:"active_batches"`
+	DedupHits       int64   `json:"dedup_hits"`
+	DedupSavedBytes int64   `json:"dedup_saved_bytes"`
+	ReadOnly        bool    `json:"read_only"`
+	Encrypted       bool    `json:"encrypted"`
 }
 
 // Node represents a virtual file or directory stored in metadata.json.
@@ -87,7 +103,7 @@ type Node struct {
 type BatchMeta struct {
 	MessageID  int   `json:"message_id"`
 	TotalSize  int64 `json:"total_size"`
-	DeadBytes  int64 `json:"dead_bytes"`
+	DeadBytes  int64 `json:"dead_bytes"
 	TotalFiles int   `json:"total_files"`
 	DeadFiles  int   `json:"dead_files"`
 }
@@ -109,12 +125,20 @@ type pendingBatchFile struct {
 	size   int64
 }
 
+// activeBatch is one open streaming batch upload. Multiple batches may be open in
+// parallel (pinned to different bots) so small-file uploads do not serialize behind
+// a single network stream. appMu serializes appends/commits to the stream;
+// batchMu guards only cheap pool bookkeeping (reservations, timers, membership).
 type activeBatch struct {
 	id     int64
 	name   string
 	stream *tgstore.BatchStream
 	files  []pendingBatchFile
 	timer  *time.Timer
+	appMu  sync.Mutex
+	// reserved counts bytes claimed by appends that have reserved space but not
+	// yet written to the stream (guarded by FS.batchMu).
+	reserved int64
 }
 
 // FS implements golang.org/x/net/webdav.FileSystem backed by Telegram messages.
@@ -128,9 +152,12 @@ type FS struct {
 	hadLocal bool
 
 	batchMu        sync.Mutex
-	curBatch       *activeBatch
+	activeBatches  []*activeBatch
 	nextBatchID    int64
 	batchUploadSem chan struct{}
+
+	dedupHits       int64 // guarded by mu
+	dedupSavedBytes int64 // guarded by mu
 
 	// Reader refcounting prevents GC or overwrites from deleting a Telegram message while a client is reading it.
 	readerMu       sync.Mutex
@@ -162,6 +189,9 @@ func New(store *tgstore.Store, dataDir string, opts Options) (*FS, error) {
 	}
 	if opts.BatchGCMinDeadMB < 0 {
 		opts.BatchGCMinDeadMB = 32
+	}
+	if opts.BatchGCMode != "lazy" {
+		opts.BatchGCMode = "compact"
 	}
 
 	f := &FS{
@@ -230,6 +260,8 @@ func (f *FS) Stats() FSStats {
 	for _, b := range f.meta.Batches {
 		deadBytes += b.DeadBytes
 	}
+	dedupHits := f.dedupHits
+	dedupSaved := f.dedupSavedBytes
 	f.mu.RUnlock()
 
 	f.readerMu.Lock()
@@ -239,15 +271,22 @@ func (f *FS) Stats() FSStats {
 	}
 	f.readerMu.Unlock()
 
+	f.batchMu.Lock()
+	activeBatches := len(f.activeBatches)
+	f.batchMu.Unlock()
+
 	return FSStats{
-		Files:         files,
-		Dirs:          dirs,
-		TotalBytes:    totalBytes,
-		Batches:       batches,
-		BatchDeadMB:   float64(deadBytes) / (1024 * 1024),
-		ActiveReaders: activeReaders,
-		ReadOnly:      f.opts.ReadOnly,
-		Encrypted:     f.opts.EncryptionKey != "",
+		Files:           files,
+		Dirs:            dirs,
+		TotalBytes:      totalBytes,
+		Batches:         batches,
+		BatchDeadMB:     float64(deadBytes) / (1024 * 1024),
+		ActiveReaders:   activeReaders,
+		ActiveBatches:   activeBatches,
+		DedupHits:       dedupHits,
+		DedupSavedBytes: dedupSaved,
+		ReadOnly:        f.opts.ReadOnly,
+		Encrypted:       f.opts.EncryptionKey != "",
 	}
 }
 
@@ -322,7 +361,7 @@ func sanitizeOrphanNodes(n *Node, curPath string) int {
 	return dropped
 }
 
-// encodeMetadataSnapshot serializes Metadata -> gzip -> optional TGWDENC1 AES-256-GCM.
+// encodeMetadataSnapshot serializes Metadata -> gzip -> optional TGWDENC3 AES-256-GCM.
 func encodeMetadataSnapshot(m Metadata, encKey string) ([]byte, error) {
 	raw, err := json.Marshal(m)
 	if err != nil {
@@ -346,7 +385,7 @@ func encodeMetadataSnapshot(m Metadata, encKey string) ([]byte, error) {
 	return encBuf.Bytes(), nil
 }
 
-// decodeMetadataSnapshot transparently handles TGWDENC2/TGWDENC1-encrypted, gzipped, or legacy plain JSON snapshots.
+// decodeMetadataSnapshot transparently handles TGWDENC-encrypted, gzipped, or legacy plain JSON snapshots.
 func decodeMetadataSnapshot(raw []byte, encKey string) (Metadata, error) {
 	data := raw
 	if tgcrypto.IsEncryptedHeader(data) {
@@ -437,6 +476,121 @@ func (f *FS) RestoreFromTG(ctx context.Context) error {
 		return nil
 	}
 
+	return nil
+}
+
+// RecoverFromChannel rebuilds metadata.json from the self-contained TGWDBAT1 trailers
+// embedded in pack messages found in the channel history (newest first). Any existing
+// metadata.json is backed up before being replaced. Files uploaded before trailers
+// existed (legacy) are not recoverable this way.
+func (f *FS) RecoverFromChannel(ctx context.Context, limit int) (int, error) {
+	if f.store == nil {
+		return 0, fmt.Errorf("telegram store is not available")
+	}
+	docs, err := f.store.ListRecentDocuments(ctx, limit)
+	if err != nil {
+		return 0, err
+	}
+
+	root := &Node{Name: "/", IsDir: true, ModTime: time.Now().UTC(), Children: make(map[string]*Node)}
+	batches := make(map[int]*BatchMeta)
+	recoveredFiles := 0
+	recoveredMsgs := 0
+
+	for _, d := range docs {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		tr, terr := ReadBatchTrailerFromStore(ctx, f.store, d.MsgID, d.Size, f.opts.EncryptionKey)
+		if terr != nil {
+			continue // not a tgwebdav pack, or trailer unreadable
+		}
+		if len(tr.Files) == 0 {
+			continue
+		}
+		recoveredMsgs++
+		for _, e := range tr.Files {
+			if aerr := applyTrailerEntry(root, d.MsgID, e); aerr != nil {
+				log.Printf("[recover] warning: skip %s: %v", e.Path, aerr)
+				continue
+			}
+			recoveredFiles++
+		}
+		batches[d.MsgID] = &BatchMeta{
+			MessageID:  d.MsgID,
+			TotalSize:  d.Size,
+			TotalFiles: len(tr.Files),
+		}
+		// Be gentle with Telegram rate limits while scanning history.
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+
+	if recoveredFiles == 0 {
+		return 0, fmt.Errorf("no recoverable tgwebdav packs found in the last %d channel messages", len(docs))
+	}
+
+	// Back up any existing metadata before overwriting it.
+	if _, statErr := os.Stat(f.metaPath); statErr == nil {
+		bak := fmt.Sprintf("%s.bak.%d", f.metaPath, time.Now().Unix())
+		if rerr := os.Rename(f.metaPath, bak); rerr != nil {
+			return 0, fmt.Errorf("backup existing metadata: %w", rerr)
+		}
+		log.Printf("[recover] existing metadata.json backed up to %s", bak)
+	}
+
+	f.mu.Lock()
+	f.meta = Metadata{
+		Version:   2,
+		UpdatedAt: time.Now().UTC(),
+		Batches:   batches,
+		Root:      root,
+	}
+	f.hadLocal = true
+	f.seedStoreOwnersLocked()
+	err = f.saveLocked(true)
+	f.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	log.Printf("[recover] recovered %d file(s) from %d pack message(s)", recoveredFiles, recoveredMsgs)
+	return recoveredFiles, nil
+}
+
+// applyTrailerEntry inserts one recovered file (a slice of message msgID) into the tree.
+func applyTrailerEntry(root *Node, msgID int, e BatchTrailerEntry) error {
+	clean := cleanPath(e.Path)
+	parts := splitPath(clean)
+	if clean == "/" || len(parts) == 0 || e.Size < 0 {
+		return fmt.Errorf("invalid entry path %q", e.Path)
+	}
+	cur := root
+	for _, p := range parts[:len(parts)-1] {
+		next, ok := cur.Children[p]
+		if !ok {
+			child := &Node{Name: p, IsDir: true, ModTime: time.Unix(e.ModTime, 0).UTC(), Children: make(map[string]*Node)}
+			cur.Children[p] = child
+			next = child
+		}
+		if !next.IsDir {
+			return fmt.Errorf("path conflict at %q", p)
+		}
+		cur = next
+	}
+	base := parts[len(parts)-1]
+	cur.Children[base] = &Node{
+		Name:      base,
+		IsDir:     false,
+		Size:      e.PlainSize,
+		EncSize:   e.Size,
+		Encrypted: e.Encrypted,
+		SHA256:    e.SHA256,
+		ModTime:   time.Unix(e.ModTime, 0).UTC(),
+		Parts:     []tgstore.UploadedPart{{MessageID: msgID, Offset: e.Offset, Size: e.Size}},
+	}
 	return nil
 }
 
@@ -712,6 +866,7 @@ func (f *FS) safeDeleteMessages(ctx context.Context, ids []int) {
 // markPartsDeletedLocked accounts for removed file parts: standalone messages are returned for deletion,
 // while batched slices increment DeadBytes/DeadFiles and trigger GC only when BOTH ratio >= BatchGCRatio
 // AND DeadBytes >= BatchGCMinDeadMB (avoiding expensive write amplification in Telegram).
+// In "lazy" GC mode compaction is never scheduled (dead bytes stay until the whole pack is deleted).
 func (f *FS) markPartsDeletedLocked(parts []tgstore.UploadedPart) (deleteMsgIDs []int, compactBatchIDs []int) {
 	type sliceKey struct {
 		msgID  int
@@ -756,7 +911,7 @@ func (f *FS) markPartsDeletedLocked(parts []tgstore.UploadedPart) (deleteMsgIDs 
 				seenDirect[p.MessageID] = true
 				deleteMsgIDs = append(deleteMsgIDs, p.MessageID)
 			}
-		} else if bm.TotalSize > 0 &&
+		} else if f.opts.BatchGCMode != "lazy" && bm.TotalSize > 0 &&
 			bm.DeadBytes >= minDeadBytes &&
 			float64(bm.DeadBytes)/float64(bm.TotalSize) >= f.opts.BatchGCRatio {
 			if !seenCompact[p.MessageID] {
@@ -787,23 +942,32 @@ func (f *FS) scheduleCompaction(batchIDs []int) {
 			f.gcMu.Lock()
 			delete(f.gcQueued, id)
 			f.gcMu.Unlock()
+			log.Printf("[batch-gc] compaction queue full; skipping msg_id=%d (it will be retried on the next deletion)", id)
 		}
 	}
 }
 
 type liveBatchRef struct {
-	fullPath string
-	offset   int64
-	size     int64
+	fullPath  string
+	offset    int64
+	size      int64
+	plainSize int64
+	sha256    string
+	encrypted bool
+	mtime     time.Time
 }
 
 func findLiveNodesInBatch(n *Node, curPath string, msgID int, out *[]liveBatchRef) {
 	if !n.IsDir {
 		if len(n.Parts) == 1 && n.Parts[0].MessageID == msgID {
 			*out = append(*out, liveBatchRef{
-				fullPath: curPath,
-				offset:   n.Parts[0].Offset,
-				size:     n.Parts[0].Size,
+				fullPath:  curPath,
+				offset:    n.Parts[0].Offset,
+				size:      n.Parts[0].Size,
+				plainSize: n.Size,
+				sha256:    n.SHA256,
+				encrypted: n.Encrypted,
+				mtime:     n.ModTime,
 			})
 		}
 		return
@@ -815,7 +979,9 @@ func findLiveNodesInBatch(n *Node, curPath string, msgID int, out *[]liveBatchRe
 }
 
 // compactBatch reads all still-live files from an old partially-deleted batch bypassing the LRU cache,
-// merges them into the active batch (avoiding tiny orphan GC packs), and safely deletes the old message.
+// repacks them into a fresh dedicated pack message with its own trailer, updates metadata pointers,
+// and safely deletes the old message. Nodes keep their old Parts until the new pack is fully committed,
+// so a crash or failure mid-compaction never loses data (at worst it leaves an orphaned message behind).
 func (f *FS) compactBatch(ctx context.Context, oldMsgID int) error {
 	f.mu.RLock()
 	var refs []liveBatchRef
@@ -831,46 +997,52 @@ func (f *FS) compactBatch(ctx context.Context, oldMsgID int) error {
 		return nil
 	}
 
+	f.mu.RLock()
+	oldBm := f.meta.Batches[oldMsgID]
+	f.mu.RUnlock()
+
 	log.Printf("[batch-gc] compacting batch msg_id=%d (%d live files, bypassing LRU)", oldMsgID, len(refs))
+
+	bname := fmt.Sprintf("tgwebdav_gc_%d.pack", time.Now().Unix())
+	bs, err := f.store.StartBatch(bname, fmt.Sprintf("tgwebdav compacted batch (from msg %d)", oldMsgID))
+	if err != nil {
+		return err
+	}
 
 	type relocated struct {
 		path      string
 		newOffset int64
 		size      int64
 	}
-
-	f.batchMu.Lock()
-	defer f.batchMu.Unlock()
-
-	if err := f.ensureActiveBatchLocked(0); err != nil {
-		return err
-	}
-	b := f.curBatch
-	if b.timer != nil {
-		b.timer.Stop()
-	}
-
 	type sliceLoc struct {
 		offset int64
 		size   int64
 	}
 	relocatedSlices := make(map[sliceLoc]sliceLoc)
 	var moved []relocated
+	var trailerEntries []BatchTrailerEntry
+
+	fail := func(e error) error {
+		bs.Abort(e)
+		return e
+	}
+
 	for _, ref := range refs {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return fail(ctx.Err())
 		}
 		oldKey := sliceLoc{offset: ref.offset, size: ref.size}
-		if dest, alreadyCopied := relocatedSlices[oldKey]; alreadyCopied {
-			b.files = append(b.files, pendingBatchFile{
-				path:   ref.fullPath,
-				offset: dest.offset,
-				size:   dest.size,
-			})
+		if dest, ok := relocatedSlices[oldKey]; ok {
+			// Identical slice already copied (a deduplicated reference): reuse the new offset.
 			moved = append(moved, relocated{path: ref.fullPath, newOffset: dest.offset, size: dest.size})
+			trailerEntries = append(trailerEntries, BatchTrailerEntry{
+				Path: ref.fullPath, Offset: dest.offset, Size: dest.size,
+				PlainSize: ref.plainSize, Encrypted: ref.encrypted,
+				SHA256: ref.sha256, ModTime: ref.mtime.Unix(),
+			})
 			continue
 		}
-		newOff := b.stream.Written()
+		newOff := bs.Written()
 		var copied int64
 		for copied < ref.size {
 			chunkLen := int64(512 * 1024)
@@ -878,112 +1050,255 @@ func (f *FS) compactBatch(ctx context.Context, oldMsgID int) error {
 				chunkLen = ref.size - copied
 			}
 			// ReadRangeNoCache keeps hot media blocks in the reader LRU untouched.
-			data, err := f.store.ReadRangeNoCache(ctx, oldMsgID, ref.offset+copied, chunkLen)
-			if err != nil {
-				return fmt.Errorf("read live file %s: %w", ref.fullPath, err)
+			data, rerr := f.store.ReadRangeNoCache(ctx, oldMsgID, ref.offset+copied, chunkLen)
+			if rerr != nil {
+				return fail(fmt.Errorf("read live file %s: %w", ref.fullPath, rerr))
 			}
 			if len(data) == 0 {
 				break
 			}
-			if _, err := b.stream.Write(data); err != nil {
-				return fmt.Errorf("write live file %s: %w", ref.fullPath, err)
+			if _, werr := bs.Write(data); werr != nil {
+				return fail(fmt.Errorf("write live file %s: %w", ref.fullPath, werr))
 			}
 			copied += int64(len(data))
 		}
 		relocatedSlices[oldKey] = sliceLoc{offset: newOff, size: copied}
-		b.files = append(b.files, pendingBatchFile{
-			path:   ref.fullPath,
-			offset: newOff,
-			size:   copied,
-		})
 		moved = append(moved, relocated{path: ref.fullPath, newOffset: newOff, size: copied})
+		trailerEntries = append(trailerEntries, BatchTrailerEntry{
+			Path: ref.fullPath, Offset: newOff, Size: copied,
+			PlainSize: ref.plainSize, Encrypted: ref.encrypted,
+			SHA256: ref.sha256, ModTime: ref.mtime.Unix(),
+		})
 	}
 
-	// Mark relocated nodes as pending on this batch before committing it cleanly.
-	f.mu.Lock()
-	for _, m := range moved {
-		if node, ok := f.lookupLocked(m.path); ok && !node.IsDir && len(node.Parts) == 1 && node.Parts[0].MessageID == oldMsgID {
-			node.PendingBatchID = b.id
+	// Give the repacked batch its own self-describing trailer before committing.
+	if len(trailerEntries) > 0 {
+		if tb, terr := EncodeBatchTrailer(BatchTrailer{
+			Version:   1,
+			CreatedAt: time.Now().Unix(),
+			Files:     trailerEntries,
+		}, f.opts.EncryptionKey); terr != nil {
+			log.Printf("[batch-gc] warning: encode trailer: %v", terr)
+		} else if _, werr := bs.Write(tb); werr != nil {
+			return fail(fmt.Errorf("write trailer: %w", werr))
 		}
 	}
-	f.mu.Unlock()
 
-	if err := f.flushActiveBatchLocked(); err != nil {
-		// Restore PendingBatchID=0 on failure so oldMsgID remains valid.
-		f.mu.Lock()
-		for _, m := range moved {
-			if node, ok := f.lookupLocked(m.path); ok && node.PendingBatchID == b.id {
-				node.PendingBatchID = 0
-			}
-		}
-		f.mu.Unlock()
+	// Commit the new pack first; only then repoint nodes and delete the old message.
+	totalNewSize := bs.Written()
+	msgID, err := bs.Commit()
+	if err != nil {
 		return fmt.Errorf("commit compacted batch: %w", err)
 	}
 
 	f.mu.Lock()
-	delete(f.meta.Batches, oldMsgID)
-	err := f.saveLocked(true)
+	liveCount := 0
+	var deadBytes int64
+	deadFiles := 0
+	for _, m := range moved {
+		node, ok := f.lookupLocked(m.path)
+		if ok && !node.IsDir && len(node.Parts) == 1 && node.Parts[0].MessageID == oldMsgID {
+			node.Parts[0] = tgstore.UploadedPart{
+				MessageID: msgID,
+				Offset:    m.newOffset,
+				Size:      m.size,
+				BotID:     bs.BotID(),
+			}
+			liveCount++
+		} else {
+			deadBytes += m.size
+			deadFiles++
+		}
+	}
+
+	// Catch nodes that started referencing oldMsgID while compaction was running
+	// (e.g. dedup clones): repoint known slices, keep the old message for unknown ones.
+	var leftovers []liveBatchRef
+	findLiveNodesInBatch(f.meta.Root, "/", oldMsgID, &leftovers)
+	for _, x := range leftovers {
+		dest, ok := relocatedSlices[sliceLoc{offset: x.offset, size: x.size}]
+		if !ok {
+			continue
+		}
+		if node, nok := f.lookupLocked(x.fullPath); nok && !node.IsDir &&
+			len(node.Parts) == 1 && node.Parts[0].MessageID == oldMsgID {
+			node.Parts[0] = tgstore.UploadedPart{
+				MessageID: msgID,
+				Offset:    dest.offset,
+				Size:      dest.size,
+				BotID:     bs.BotID(),
+			}
+			liveCount++
+		}
+	}
+
+	// Anything still referencing oldMsgID after repointing was created mid-compaction
+	// with a slice we did not copy: keep the old message so those nodes stay readable.
+	var remaining []liveBatchRef
+	findLiveNodesInBatch(f.meta.Root, "/", oldMsgID, &remaining)
+	keepOld := len(remaining) > 0
+
+	if liveCount > 0 {
+		f.meta.Batches[msgID] = &BatchMeta{
+			MessageID:  msgID,
+			TotalSize:  totalNewSize,
+			DeadBytes:  deadBytes,
+			TotalFiles: len(moved),
+			DeadFiles:  deadFiles,
+		}
+	}
+	if keepOld {
+		if oldBm != nil {
+			f.meta.Batches[oldMsgID] = oldBm
+		} else {
+			var remainingBytes int64
+			for _, x := range remaining {
+				remainingBytes += x.size
+			}
+			f.meta.Batches[oldMsgID] = &BatchMeta{
+				MessageID:  oldMsgID,
+				TotalSize:  remainingBytes + 1,
+				TotalFiles: len(remaining) + 1,
+			}
+		}
+		log.Printf("[batch-gc] msg_id=%d gained %d live slice(s) during compaction; keeping old message", oldMsgID, len(remaining))
+	} else {
+		delete(f.meta.Batches, oldMsgID)
+	}
+	err = f.saveLocked(true)
 	f.mu.Unlock()
 	if err != nil {
 		return err
 	}
 
-	// Safe delete defers removal if any client is still streaming from oldMsgID.
-	f.safeDeleteMessages(ctx, []int{oldMsgID})
-	log.Printf("[batch-gc] compacted msg_id=%d (%d live files merged & committed)", oldMsgID, len(moved))
+	if liveCount == 0 {
+		_ = f.store.DeleteMessages(ctx, []int{msgID})
+	}
+	if !keepOld {
+		f.safeDeleteMessages(ctx, []int{oldMsgID})
+	}
+	log.Printf("[batch-gc] compacted msg_id=%d -> new msg_id=%d (%d live files, %d bytes)",
+		oldMsgID, msgID, liveCount, totalNewSize)
 	return nil
 }
 
-func (f *FS) ensureActiveBatchLocked(incomingBytes int64) error {
+// ---------------------------------------------------------------------------
+// Active batch pool
+// ---------------------------------------------------------------------------
+
+// reserveBatchSlot reserves space for a `size`-byte append in one of the open batches,
+// opening a new batch (and asynchronously flushing full ones) when needed. The caller
+// must either append to the returned batch or call releaseBatchSlot.
+func (f *FS) reserveBatchSlot(size int64) (*activeBatch, error) {
 	maxBatchBytes := int64(f.opts.BatchMaxSizeMB) * 1024 * 1024
-	if f.curBatch != nil && incomingBytes > 0 && f.curBatch.stream.Written()+incomingBytes > maxBatchBytes {
-		if err := f.flushActiveBatchLocked(); err != nil {
-			return err
-		}
-	}
-	if f.curBatch == nil {
-		f.nextBatchID++
-		id := f.nextBatchID
-		bname := fmt.Sprintf("tgwebdav_batch_%d_%d.pack", time.Now().Unix(), id)
-		bs, err := f.store.StartBatch(bname, fmt.Sprintf("tgwebdav packed batch #%d", id))
-		if err != nil {
-			return err
-		}
-		f.curBatch = &activeBatch{
-			id:     id,
-			name:   bname,
-			stream: bs,
-		}
-	}
-	return nil
-}
 
-// FlushActiveBatch commits the currently open small-file streaming batch (if any) to Telegram
-// and updates all its files' MessageIDs in metadata.json.
-func (f *FS) FlushActiveBatch() error {
 	f.batchMu.Lock()
 	defer f.batchMu.Unlock()
-	return f.flushActiveBatchLocked()
+
+	// Prefer the least-filled batch that still has room.
+	var best *activeBatch
+	var bestUsed int64 = -1
+	for _, b := range f.activeBatches {
+		used := b.stream.Written() + b.reserved
+		if used+size <= maxBatchBytes && (best == nil || used < bestUsed) {
+			best = b
+			bestUsed = used
+		}
+	}
+	if best != nil {
+		best.reserved += size
+		if best.timer != nil {
+			best.timer.Stop()
+			best.timer = nil
+		}
+		return best, nil
+	}
+
+	// Every open batch is full: flush them all asynchronously and open a fresh one.
+	if len(f.activeBatches) > 0 {
+		full := append([]*activeBatch(nil), f.activeBatches...)
+		go func() {
+			for _, b := range full {
+				if err := f.flushBatch(b); err != nil {
+					log.Printf("[batch] overflow flush error: %v", err)
+				}
+			}
+		}()
+	}
+
+	if f.store == nil {
+		return nil, fmt.Errorf("telegram store is not available")
+	}
+	f.nextBatchID++
+	id := f.nextBatchID
+	bname := fmt.Sprintf("tgwebdav_batch_%d_%d.pack", time.Now().Unix(), id)
+	bs, err := f.store.StartBatch(bname, fmt.Sprintf("tgwebdav packed batch #%d", id))
+	if err != nil {
+		return nil, err
+	}
+	b := &activeBatch{id: id, name: bname, stream: bs, reserved: size}
+	f.activeBatches = append(f.activeBatches, b)
+	return b, nil
 }
 
-func (f *FS) flushActiveBatchLocked() error {
-	b := f.curBatch
-	if b == nil {
-		return nil
+// releaseBatchSlot gives back a reservation made by reserveBatchSlot without appending.
+func (f *FS) releaseBatchSlot(b *activeBatch, size int64) {
+	f.batchMu.Lock()
+	b.reserved -= size
+	f.batchMu.Unlock()
+}
+
+// FlushActiveBatch commits all open small-file streaming batches to Telegram
+// and updates their files' MessageIDs in metadata.json.
+func (f *FS) FlushActiveBatch() error {
+	f.batchMu.Lock()
+	snapshot := append([]*activeBatch(nil), f.activeBatches...)
+	f.batchMu.Unlock()
+
+	var firstErr error
+	for _, b := range snapshot {
+		if err := f.flushBatch(b); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
+	return firstErr
+}
+
+// flushBatch commits one open batch. It takes the batch's appMu (waiting for any
+// in-flight append to drain), removes the batch from the pool, writes the trailer
+// manifest and commits. Holding only this batch's appMu means other batches keep
+// accepting appends while the commit is in flight.
+func (f *FS) flushBatch(b *activeBatch) error {
+	b.appMu.Lock()
+	defer b.appMu.Unlock()
+
+	f.batchMu.Lock()
 	if b.timer != nil {
 		b.timer.Stop()
 		b.timer = nil
 	}
-	f.curBatch = nil
+	found := false
+	for i, x := range f.activeBatches {
+		if x == b {
+			f.activeBatches = append(f.activeBatches[:i], f.activeBatches[i+1:]...)
+			found = true
+			break
+		}
+	}
+	if !found {
+		// Already flushed (or being flushed) by another goroutine.
+		f.batchMu.Unlock()
+		return nil
+	}
+	f.batchMu.Unlock()
 
 	if len(b.files) == 0 || b.stream.Written() == 0 {
 		b.stream.Abort(nil)
 		return nil
 	}
 
-	// Append self-contained TGWDBAT1 trailer manifest (gzip + optional TGWDENC2) so this batch
-	// can be recovered even if metadata.json is lost.
+	// Append the self-contained TGWDBAT1 trailer manifest so this batch can be
+	// recovered even if metadata.json is completely lost.
 	var trailerEntries []BatchTrailerEntry
 	f.mu.RLock()
 	for _, pf := range b.files {
@@ -1022,9 +1337,9 @@ func (f *FS) flushActiveBatchLocked() error {
 			if parent, base, ok := f.lookupParentLocked(pf.path); ok {
 				if n, exists := parent.Children[base]; exists && n.PendingBatchID == b.id {
 					if len(n.Parts) == 0 {
-						delete(parent.Children, base)
+							delete(parent.Children, base)
 					} else {
-						n.PendingBatchID = 0
+							n.PendingBatchID = 0
 					}
 				}
 			}
@@ -1072,6 +1387,68 @@ func (f *FS) flushActiveBatchLocked() error {
 	log.Printf("[batch] committed %s -> msg_id=%d (%d files, %d bytes)", b.name, msgID, liveCount, totalSize)
 	return err
 }
+
+// ---------------------------------------------------------------------------
+// Deduplication
+// ---------------------------------------------------------------------------
+
+// findDedupSourceLocked returns a committed node with identical plaintext hash, size
+// and encryption state whose Telegram Parts can be shared by a new node (zero upload).
+// Must be called with f.mu held (write lock, since the caller replaces a node atomically).
+func (f *FS) findDedupSourceLocked(sha string, size int64, encrypted bool) *Node {
+	if sha == "" || f.meta.Root == nil {
+		return nil
+	}
+	var found *Node
+	var walk func(n *Node)
+	walk = func(n *Node) {
+		if found != nil {
+			return
+		}
+		if n.IsDir {
+			for _, ch := range n.Children {
+				walk(ch)
+			}
+			return
+		}
+		if n.SHA256 == sha && n.Size == size && n.Encrypted == encrypted &&
+			n.PendingBatchID == 0 && len(n.Parts) > 0 {
+			found = n
+		}
+	}
+	walk(f.meta.Root)
+	return found
+}
+
+// dedupCloneLocked replaces the node at path with a clone sharing src's Parts.
+// Returns the delete/compact actions for the node it overwrote.
+func (f *FS) dedupCloneLocked(clean, sha string, size int64, encrypted bool, src *Node, mtime time.Time) (deleteIDs, compactIDs []int, ok bool) {
+	parent, base, ok2 := f.lookupParentLocked(clean)
+	if !ok2 {
+		return nil, nil, false
+	}
+	var oldParts []tgstore.UploadedPart
+	if prev, exists := parent.Children[base]; exists {
+		collectParts(prev, &oldParts)
+	}
+	parent.Children[base] = &Node{
+		Name:      base,
+		IsDir:     false,
+		Size:      size,
+		EncSize:   src.EncSize,
+		Encrypted: src.Encrypted,
+		SHA256:    sha,
+		ModTime:   mtime,
+		Parts:     append([]tgstore.UploadedPart(nil), src.Parts...),
+	}
+	parent.ModTime = mtime
+	deleteIDs, compactIDs = f.markPartsDeletedLocked(oldParts)
+	return deleteIDs, compactIDs, true
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem operations
+// ---------------------------------------------------------------------------
 
 // Mkdir creates a directory in the virtual filesystem.
 func (f *FS) Mkdir(_ context.Context, name string, _ os.FileMode) error {
@@ -1360,7 +1737,7 @@ type dirHandle struct {
 
 func (d *dirHandle) Close() error                   { return nil }
 func (d *dirHandle) Read([]byte) (int, error)       { return 0, os.ErrInvalid }
-func (d *dirHandle) Write([]byte) (int, error)      { return 0, os.ErrInvalid }
+func (d *dirHandle) Write([]byte) (int, error)     { return 0, os.ErrInvalid }
 func (d *dirHandle) Seek(int64, int) (int64, error) { return 0, os.ErrInvalid }
 func (d *dirHandle) Stat() (os.FileInfo, error)     { return d.info, nil }
 func (d *dirHandle) Readdir(count int) ([]os.FileInfo, error) {
@@ -1381,9 +1758,9 @@ func (d *dirHandle) Readdir(count int) ([]os.FileInfo, error) {
 	return res, nil
 }
 
-// batchWriteFile buffers a small file (<= batch_max_file_mb) without holding batchMu during network I/O,
-// computes SHA256 on the fly, and appends atomically to the shared BatchStream in Close().
-// This eliminates head-of-line blocking by slow clients and prevents partial/corrupt bytes in batches.
+// batchWriteFile buffers a small file (<= batch_max_file_mb) in RAM without holding any
+// shared lock during network I/O, computes SHA256 on the fly, deduplicates against existing
+// content, and appends atomically to one of the parallel open batch streams in Close().
 type batchWriteFile struct {
 	ctx          context.Context
 	fs           *FS
@@ -1429,8 +1806,8 @@ func (w *batchWriteFile) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (w *batchWriteFile) Read([]byte) (int, error)          { return 0, os.ErrInvalid }
-func (w *batchWriteFile) Seek(int64, int) (int64, error)    { return 0, os.ErrInvalid }
+func (w *batchWriteFile) Read([]byte) (int, error)           { return 0, os.ErrInvalid }
+func (w *batchWriteFile) Seek(int64, int) (int64, error)     { return 0, os.ErrInvalid }
 func (w *batchWriteFile) Readdir(int) ([]os.FileInfo, error) { return nil, os.ErrInvalid }
 func (w *batchWriteFile) Stat() (os.FileInfo, error) {
 	return fileInfo{name: w.name, size: w.written, modTime: w.mtime}, nil
@@ -1454,107 +1831,254 @@ func (w *batchWriteFile) Close() error {
 	}
 
 	sumHex := hex.EncodeToString(w.hasher.Sum(nil))
-	payload := w.buf.Bytes()
-	encrypted := false
+	encrypted := w.fs.opts.EncryptionKey != ""
+	now := time.Now().UTC()
 
-	if w.fs.opts.EncryptionKey != "" {
+	// Content-addressed dedup: share the Telegram parts of an identical existing file (zero upload).
+	if w.fs.opts.DedupEnabled && sumHex != "" && w.written > 0 {
+		deduped := false
+		var delIDs, compIDs []int
+		w.fs.mu.Lock()
+		if src := w.fs.findDedupSourceLocked(sumHex, w.written, encrypted); src != nil {
+			var ok bool
+			delIDs, compIDs, ok = w.fs.dedupCloneLocked(w.path, sumHex, w.written, encrypted, src, now)
+			if ok {
+				w.fs.dedupHits++
+				w.fs.dedupSavedBytes += w.written
+				_ = w.fs.saveLocked(true)
+				deduped = true
+			}
+		}
+		w.fs.mu.Unlock()
+		if deduped {
+			log.Printf("[dedup] %s reuses existing content (sha256=%s...)", w.path, sumHex[:12])
+			if len(delIDs) > 0 {
+				go w.fs.safeDeleteMessages(context.Background(), delIDs)
+			}
+			if len(compIDs) > 0 {
+				w.fs.scheduleCompaction(compIDs)
+			}
+			return nil
+		}
+	}
+
+	payload := w.buf.Bytes()
+	if encrypted {
 		var encBuf bytes.Buffer
 		if _, _, err := tgcrypto.EncryptStream(&encBuf, bytes.NewReader(payload), w.fs.opts.EncryptionKey); err != nil {
 			return fmt.Errorf("encrypt %s: %w", w.path, err)
 		}
 		payload = encBuf.Bytes()
-		encrypted = true
 	}
-
 	storedSize := int64(len(payload))
-
-	w.fs.batchMu.Lock()
-	defer w.fs.batchMu.Unlock()
-
-	if err := w.fs.ensureActiveBatchLocked(storedSize); err != nil {
-		return err
-	}
-	b := w.fs.curBatch
-	if b.timer != nil {
-		b.timer.Stop()
-	}
-
-	startOff := b.stream.Written()
-	if _, err := b.stream.Write(payload); err != nil {
-		return fmt.Errorf("append %s to batch: %w", w.path, err)
-	}
-
-	b.files = append(b.files, pendingBatchFile{
-		path:   w.path,
-		offset: startOff,
-		size:   storedSize,
-	})
-
-	now := time.Now().UTC()
-	var oldParts []tgstore.UploadedPart
-
-	w.fs.mu.Lock()
-	parent, base, ok := w.fs.lookupParentLocked(w.path)
-	if !ok {
-		w.fs.mu.Unlock()
-		return os.ErrNotExist
-	}
-	if prev, exists := parent.Children[base]; exists {
-		collectParts(prev, &oldParts)
-	}
-	parent.Children[base] = &Node{
-		Name:           base,
-		IsDir:          false,
-		Size:           w.written,
-		EncSize:        storedSize,
-		Encrypted:      encrypted,
-		SHA256:         sumHex,
-		ModTime:        now,
-		PendingBatchID: b.id,
-	}
-	parent.ModTime = now
-	deleteIDs, compactIDs := w.fs.markPartsDeletedLocked(oldParts)
-	w.fs.mu.Unlock()
-
-	if len(deleteIDs) > 0 {
-		go func(ids []int) {
-			dctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			w.fs.safeDeleteMessages(dctx, ids)
-		}(deleteIDs)
-	}
-	if len(compactIDs) > 0 {
-		w.fs.scheduleCompaction(compactIDs)
-	}
-
 	maxBatchBytes := int64(w.fs.opts.BatchMaxSizeMB) * 1024 * 1024
-	if w.fs.opts.BatchSyncCommit || b.stream.Written() >= maxBatchBytes {
-		return w.fs.flushActiveBatchLocked()
-	}
 
-	idleDur := time.Duration(w.fs.opts.BatchIdleSec) * time.Second
-	batchID := b.id
-	b.timer = time.AfterFunc(idleDur, func() {
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		b, err := w.fs.reserveBatchSlot(storedSize)
+		if err != nil {
+			return err
+		}
+
+		b.appMu.Lock()
+		startOff := b.stream.Written()
+		_, werr := b.stream.Write(payload)
+		if werr != nil {
+			b.appMu.Unlock()
+			w.fs.releaseBatchSlot(b, storedSize)
+			// The batch was flushed between our reservation and append; retry on a fresh one.
+			lastErr = werr
+			continue
+		}
+
+		// Register the slice and its VFS node while still holding appMu, so a concurrent
+		// flush of this batch can never commit without this file being accounted for.
 		w.fs.batchMu.Lock()
-		defer w.fs.batchMu.Unlock()
-		if w.fs.curBatch != nil && w.fs.curBatch.id == batchID {
-			if err := w.fs.flushActiveBatchLocked(); err != nil {
+		b.reserved -= storedSize
+		b.files = append(b.files, pendingBatchFile{
+			path:   w.path,
+			offset: startOff,
+			size:   storedSize,
+		})
+		full := b.stream.Written()+b.reserved >= maxBatchBytes
+		w.fs.batchMu.Unlock()
+
+		var oldParts []tgstore.UploadedPart
+		w.fs.mu.Lock()
+		parent, base, ok := w.fs.lookupParentLocked(w.path)
+		if !ok {
+			w.fs.mu.Unlock()
+			b.appMu.Unlock()
+			return os.ErrNotExist
+		}
+		if prev, exists := parent.Children[base]; exists {
+			collectParts(prev, &oldParts)
+		}
+		parent.Children[base] = &Node{
+			Name:           base,
+			IsDir:          false,
+			Size:           w.written,
+			EncSize:        storedSize,
+			Encrypted:      encrypted,
+			SHA256:         sumHex,
+			ModTime:        now,
+			PendingBatchID: b.id,
+		}
+		parent.ModTime = now
+		deleteIDs, compactIDs := w.fs.markPartsDeletedLocked(oldParts)
+		w.fs.mu.Unlock()
+		b.appMu.Unlock()
+
+		if len(deleteIDs) > 0 {
+			go func(ids []int) {
+				dctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				w.fs.safeDeleteMessages(dctx, ids)
+			}(deleteIDs)
+		}
+		if len(compactIDs) > 0 {
+			w.fs.scheduleCompaction(compactIDs)
+		}
+
+		if full || w.fs.opts.BatchSyncCommit {
+			return w.fs.flushBatch(b)
+		}
+
+		idleDur := time.Duration(w.fs.opts.BatchIdleSec) * time.Second
+		w.fs.batchMu.Lock()
+		if b.timer != nil {
+			b.timer.Stop()
+		}
+		b.timer = time.AfterFunc(idleDur, func() {
+			if err := w.fs.flushBatch(b); err != nil {
 				log.Printf("[batch] idle flush error: %v", err)
 			}
-		}
-	})
-	return nil
+		})
+		w.fs.batchMu.Unlock()
+		return nil
+	}
+
+	if lastErr != nil {
+		return fmt.Errorf("append %s to batch: %w", w.path, lastErr)
+	}
+	return fmt.Errorf("append %s to batch: no batch available", w.path)
 }
 
 type uploadResult struct {
-	parts     []tgstore.UploadedPart
-	encSize   int64
-	encrypted bool
-	err       error
+	parts          []tgstore.UploadedPart
+	encSize        int64
+	encrypted      bool
+	useTrailer     bool
+	storedFileSize int64
+	err            error
 }
 
-// streamWriteFile streams PUT bytes directly to Telegram via io.Pipe,
-// so WebDAV/SFTP clients see real Telegram upload progress and no disk cache is used.
+// trailerSuffixReader serves the underlying stream and, once it reaches EOF (which can
+// only happen after the client finished writing), appends a fixed-size trailer slot so
+// the declared upload size stays known upfront and the uploader keeps using parallel parts.
+type trailerSuffixReader struct {
+	r      io.Reader
+	build  func() []byte
+	suffix []byte
+	built  bool
+}
+
+func (s *trailerSuffixReader) Read(p []byte) (int, error) {
+	for {
+		if !s.built {
+			n, err := s.r.Read(p)
+			if n > 0 {
+				return n, nil
+			}
+			if err == io.EOF {
+				s.suffix = s.build()
+				s.built = true
+				continue
+			}
+			if err != nil {
+				return 0, err
+			}
+			continue
+		}
+		if len(s.suffix) == 0 {
+			return 0, io.EOF
+		}
+		n := copy(p, s.suffix)
+		s.suffix = s.suffix[n:]
+		return n, nil
+	}
+}
+
+// streamWriteFile streams PUT bytes directly to Telegram via io.Pipe, so WebDAV/SFTP
+// clients see real Telegram upload progress and no disk cache is used. When the file
+// fits a single message, a fixed-size TGWDBAT1 trailer slot is appended, turning every
+// such file into a self-describing "batch of one" (unified batching).
+func streamWriteUpload(ctx context.Context, f *FS, w *streamWriteFile, pr *io.PipeReader) {
+	encrypted := f.opts.EncryptionKey != "" && w.expectedSize != 0
+	storedFileSize := w.expectedSize
+	if encrypted && w.expectedSize > 0 {
+		storedFileSize = tgcrypto.EncryptedSize(w.expectedSize)
+	}
+	uploadExpected := storedFileSize
+
+	useTrailer := f.opts.UnifiedBatching && w.expectedSize > 0 &&
+		storedFileSize > 0 && storedFileSize+UnifiedTrailerSlotSize <= tgstore.MaxPartBytes
+	if useTrailer {
+		uploadExpected = storedFileSize + UnifiedTrailerSlotSize
+	}
+
+	var uploadReader io.Reader = pr
+	if encrypted {
+		encPR, encPW := io.Pipe()
+		uploadReader = encPR
+		go func() {
+			_, _, err := tgcrypto.EncryptStream(encPW, pr, f.opts.EncryptionKey)
+			_ = encPW.CloseWithError(err)
+		}()
+	}
+	if useTrailer {
+		uploadReader = &trailerSuffixReader{
+			r: uploadReader,
+			build: func() []byte {
+				// Reached only after all client writes finished (pipe closed), so the hasher is final.
+				tr := BatchTrailer{
+					Version:   1,
+					CreatedAt: time.Now().Unix(),
+					Files: []BatchTrailerEntry{{
+						Path:      w.path,
+						Offset:    0,
+						Size:      storedFileSize,
+						PlainSize: w.written,
+						Encrypted: encrypted,
+						SHA256:    hex.EncodeToString(w.hasher.Sum(nil)),
+						ModTime:   w.mtime.Unix(),
+						}},
+				}
+				return BuildUnifiedTrailerSlot(tr, f.opts.EncryptionKey, UnifiedTrailerSlotSize)
+			},
+		}
+	}
+
+	parts, sentBytes, err := f.store.UploadStream(ctx, uploadReader, uploadExpected, w.name, w.path)
+	if err != nil {
+		_ = pr.CloseWithError(err)
+		w.doneCh <- uploadResult{err: err}
+		return
+	}
+	if useTrailer && len(parts) > 0 {
+		// The trailer slot belongs to the message, not to the file's logical bytes.
+		parts[len(parts)-1].Size -= UnifiedTrailerSlotSize
+	}
+	_ = pr.Close()
+	w.doneCh <- uploadResult{
+		parts:          parts,
+		encSize:        sentBytes,
+		encrypted:      encrypted && sentBytes > 0,
+		useTrailer:     useTrailer,
+		storedFileSize: storedFileSize,
+	}
+}
+
 type streamWriteFile struct {
 	ctx          context.Context
 	fs           *FS
@@ -1583,39 +2107,7 @@ func newStreamWriteFile(ctx context.Context, f *FS, cleanPath string, expectedSi
 		pw:           pw,
 		doneCh:       make(chan uploadResult, 1),
 	}
-
-	go func() {
-		var uploadReader io.Reader = pr
-		uploadExpected := expectedSize
-		encrypted := false
-
-		if f.opts.EncryptionKey != "" && expectedSize != 0 {
-			encrypted = true
-			if expectedSize > 0 {
-				uploadExpected = tgcrypto.EncryptedSize(expectedSize)
-			}
-			encPR, encPW := io.Pipe()
-			uploadReader = encPR
-			go func() {
-				_, _, err := tgcrypto.EncryptStream(encPW, pr, f.opts.EncryptionKey)
-				_ = encPW.CloseWithError(err)
-			}()
-		}
-
-		parts, sentBytes, err := f.store.UploadStream(ctx, uploadReader, uploadExpected, w.name, cleanPath)
-		if err != nil {
-			_ = pr.CloseWithError(err)
-			w.doneCh <- uploadResult{err: err}
-			return
-		}
-		_ = pr.Close()
-		w.doneCh <- uploadResult{
-			parts:     parts,
-			encSize:   sentBytes,
-			encrypted: encrypted && sentBytes > 0,
-		}
-	}()
-
+	go streamWriteUpload(ctx, f, w, pr)
 	return w
 }
 
@@ -1626,8 +2118,8 @@ func (w *streamWriteFile) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (w *streamWriteFile) Read([]byte) (int, error)          { return 0, os.ErrInvalid }
-func (w *streamWriteFile) Seek(int64, int) (int64, error)    { return 0, os.ErrInvalid }
+func (w *streamWriteFile) Read([]byte) (int, error)           { return 0, os.ErrInvalid }
+func (w *streamWriteFile) Seek(int64, int) (int64, error)     { return 0, os.ErrInvalid }
 func (w *streamWriteFile) Readdir(int) ([]os.FileInfo, error) { return nil, os.ErrInvalid }
 func (w *streamWriteFile) Stat() (os.FileInfo, error) {
 	return fileInfo{name: w.name, size: w.written, modTime: w.mtime}, nil
@@ -1659,8 +2151,48 @@ func (w *streamWriteFile) Close() error {
 	}
 
 	sumHex := hex.EncodeToString(w.hasher.Sum(nil))
-	var oldParts []tgstore.UploadedPart
 	now := time.Now().UTC()
+
+	// Post-upload dedup: if identical content already exists, point the new node at the
+	// existing Telegram parts and delete the freshly uploaded (redundant) message(s).
+	if w.fs.opts.DedupEnabled && sumHex != "" && w.written > 0 {
+		deduped := false
+		var delIDs []int
+		var saveErr error
+		w.fs.mu.Lock()
+		if src := w.fs.findDedupSourceLocked(sumHex, w.written, res.encrypted); src != nil {
+			if _, _, ok := w.fs.dedupCloneLocked(w.path, sumHex, w.written, res.encrypted, src, now); ok {
+				seen := make(map[int]bool)
+				for _, p := range res.parts {
+					if p.MessageID > 0 && !seen[p.MessageID] {
+						seen[p.MessageID] = true
+						delIDs = append(delIDs, p.MessageID)
+					}
+				}
+				w.fs.dedupHits++
+				w.fs.dedupSavedBytes += w.written
+				saveErr = w.fs.saveLocked(true)
+				deduped = saveErr == nil
+			}
+		}
+		w.fs.mu.Unlock()
+		if deduped {
+			log.Printf("[dedup] %s reuses existing content; dropping redundant upload", w.path)
+			if len(delIDs) > 0 {
+				go func(ids []int) {
+					dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					w.fs.safeDeleteMessages(dctx, ids)
+				}(delIDs)
+			}
+			return nil
+		}
+		if saveErr != nil {
+			return saveErr
+		}
+	}
+
+	var oldParts []tgstore.UploadedPart
 
 	w.fs.mu.Lock()
 	parent, base, ok := w.fs.lookupParentLocked(w.path)
@@ -1671,11 +2203,15 @@ func (w *streamWriteFile) Close() error {
 	if prev, exists := parent.Children[base]; exists {
 		collectParts(prev, &oldParts)
 	}
+	encSize := res.encSize
+	if res.useTrailer {
+		encSize = res.storedFileSize
+	}
 	parent.Children[base] = &Node{
 		Name:      base,
 		IsDir:     false,
 		Size:      w.written,
-		EncSize:   res.encSize,
+		EncSize:   encSize,
 		Encrypted: res.encrypted,
 		SHA256:    sumHex,
 		ModTime:   now,
@@ -1683,6 +2219,17 @@ func (w *streamWriteFile) Close() error {
 	}
 	parent.ModTime = now
 	deleteIDs, compactIDs := w.fs.markPartsDeletedLocked(oldParts)
+	if res.useTrailer && len(res.parts) > 0 {
+		// Register the message as a single-file batch so GC accounting is unified:
+		// the trailer slot counts as permanently dead space, and deleting the file
+		// drives DeadBytes to TotalSize, triggering the normal full-message delete.
+		w.fs.meta.Batches[res.parts[0].MessageID] = &BatchMeta{
+			MessageID:  res.parts[0].MessageID,
+			TotalSize:  res.encSize,
+			DeadBytes:  UnifiedTrailerSlotSize,
+			TotalFiles: 1,
+		}
+	}
 	err := w.fs.saveLocked(true)
 	w.fs.mu.Unlock()
 	if err != nil {
@@ -1715,6 +2262,7 @@ type readFile struct {
 	initEncOnce sync.Once
 	initEncErr  error
 	encVersion  int
+	encHdrSize  int
 	encSalt     []byte
 	encAEAD     cipher.AEAD
 	cachedIdx   int64
@@ -1752,6 +2300,8 @@ func (r *readFile) Seek(offset int64, whence int) (int64, error) {
 	return r.pos, nil
 }
 
+// readRaw reads length bytes starting at offset from the concatenated Telegram message parts,
+// respecting each part's internal Offset (for batched files).
 func (r *readFile) readRaw(offset, length int64) ([]byte, error) {
 	if length <= 0 {
 		return nil, nil
@@ -1795,18 +2345,19 @@ func (r *readFile) ensureEncReady() error {
 			r.initEncErr = err
 			return
 		}
-		ver, salt, err := tgcrypto.ParseHeader(hdr)
+		hi, err := tgcrypto.ParseHeader(hdr)
 		if err != nil {
 			r.initEncErr = err
 			return
 		}
-		aead, err := tgcrypto.NewAEADForVersion(r.encryptionKey, ver, salt)
+		aead, err := tgcrypto.NewAEADFromHeader(r.encryptionKey, hi)
 		if err != nil {
 			r.initEncErr = err
 			return
 		}
-		r.encVersion = ver
-		r.encSalt = salt
+		r.encVersion = hi.Version
+		r.encHdrSize = hi.HeaderSize
+		r.encSalt = hi.Salt
 		r.encAEAD = aead
 	})
 	return r.initEncErr
@@ -1822,15 +2373,19 @@ func (r *readFile) Read(p []byte) (int, error) {
 
 	if !r.node.Encrypted {
 		data, err := r.readRaw(r.pos, int64(len(p)))
-		if err != nil && len(data) == 0 {
+		n := copy(p, data)
+		r.pos += int64(n)
+		if err != nil && n == 0 {
 			if !errors.Is(err, context.Canceled) {
 				log.Printf("[vfs] ERROR read %s at offset=%d: %v", r.node.Name, r.pos, err)
 			}
 			return 0, err
 		}
-		n := copy(p, data)
-		r.pos += int64(n)
-		return n, nil
+		if n == 0 && err == nil {
+			// Parts exhausted before node.Size (inconsistent metadata): treat as EOF.
+			return 0, io.EOF
+		}
+		return n, err
 	}
 
 	if err := r.ensureEncReady(); err != nil {
@@ -1842,7 +2397,7 @@ func (r *readFile) Read(p []byte) (int, error) {
 
 	chunkIdx := r.pos / tgcrypto.PlainChunkSize
 	if !r.hasCached || r.cachedIdx != chunkIdx {
-		encOff, encLen, _ := tgcrypto.ChunkRange(chunkIdx, r.node.Size)
+		encOff, encLen, _ := tgcrypto.ChunkRangeFor(chunkIdx, r.node.Size, r.encHdrSize)
 		framed, err := r.readRaw(encOff, encLen)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {

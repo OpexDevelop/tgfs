@@ -21,6 +21,13 @@ const (
 	BatchTrailerMagic      = "TGWDBAT1"
 	batchTrailerFooterSize = 4 + 8 // uint32 length + 8-byte magic
 	maxBatchTrailerBytes   = 32 * 1024 * 1024
+
+	// UnifiedTrailerSlotSize is the fixed-size region reserved at the tail of every
+	// unified single-file batch message, laid out as:
+	//   [file bytes][space padding][encoded trailer][footer]
+	// Reserving a fixed slot upfront keeps the upload size known before the file's
+	// SHA256 is computable, preserving the uploader's parallel part upload.
+	UnifiedTrailerSlotSize = 16 * 1024
 )
 
 // ErrNoBatchTrailer indicates the batch file does not end with a TGWDBAT1 trailer.
@@ -43,6 +50,28 @@ type BatchTrailer struct {
 	Version   int                 `json:"v"`
 	CreatedAt int64               `json:"created_at"`
 	Files     []BatchTrailerEntry `json:"files"`
+}
+
+// BuildUnifiedTrailerSlot returns exactly slotSize bytes laid out as
+// [space padding][encoded trailer] so the declared upload size stays known upfront.
+// The padding sits between the file bytes and the trailer and is never read as file
+// data; the trailer self-locates from the footer at the very end of the message.
+// If the encoded trailer does not fit the slot, the whole slot is filled with spaces
+// (no footer), meaning the message simply carries no recoverable trailer.
+func BuildUnifiedTrailerSlot(tr BatchTrailer, encKey string, slotSize int) []byte {
+	out := make([]byte, slotSize)
+	for i := range out {
+		out[i] = ' '
+	}
+	if slotSize <= batchTrailerFooterSize {
+		return out
+	}
+	tb, err := EncodeBatchTrailer(tr, encKey)
+	if err != nil || len(tb) > slotSize {
+		return out
+	}
+	copy(out[slotSize-len(tb):], tb)
+	return out
 }
 
 // EncodeBatchTrailer serializes, gzips, optionally encrypts (TGWDENC2), and frames
