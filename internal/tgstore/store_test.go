@@ -98,4 +98,17 @@ func TestWorkersForMsgChannelVsSupergroup(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("channel mode must return all 2 alive bots for parallel reads, got %d", len(got))
 	}
+
+	// Supergroup, owner bot offline: must fall back to probing the remaining alive
+	// bots instead of failing the read outright.
+	s.isBroadcast.Store(false)
+	w1.alive.Store(false)
+	got, err = s.workersForMsg(93)
+	if err != nil {
+		t.Fatalf("workersForMsg with offline owner: %v", err)
+	}
+	if len(got) != 1 || got[0].botID != 11111 {
+		t.Fatalf("expected fallback to alive bot 11111, got %d workers", len(got))
+	}
+	w1.alive.Store(true)
 }
