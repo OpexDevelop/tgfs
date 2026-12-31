@@ -90,18 +90,18 @@ jobs:
       - name: Build test binary
         run: CGO_ENABLED=0 go build -o tgwebdav ./cmd/tgwebdav
 
-      - name: Live test: default settings (unencrypted, dedup, trash)
+      - name: "Live test: default settings (unencrypted, dedup, trash)"
         run: |
           DATA_DIR="$RUNNER_TEMP/live1" ./tgwebdav -livetest
 
-      - name: Live test: encrypted, encrypted metadata on disk
+      - name: "Live test: encrypted, encrypted metadata on disk"
         env:
           ENCRYPTION_KEY: ci-only-passphrase-not-used-anywhere-else
           ARGON2_MEMORY_MB: "64"
         run: |
           DATA_DIR="$RUNNER_TEMP/live2" ./tgwebdav -livetest
 
-      - name: Live test: trash off, lazy GC, dedup off
+      - name: "Live test: trash off, lazy GC, dedup off"
         env:
           TRASH_ENABLED: "false"
           BATCH_GC_MODE: lazy
