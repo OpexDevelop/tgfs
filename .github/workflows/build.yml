@@ -28,7 +28,7 @@ jobs:
         run: go vet ./...
 
       - name: Test
-        run: go test ./...
+        run: go test -race ./...
 
       - name: Build static Android arm64 binary (Termux)
         run: |
@@ -61,3 +61,50 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+
+  live-test:
+    name: Live test against the Telegram channel
+    # Secrets are not exposed to pull requests from forks.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      TG_API_ID: ${{ secrets.API_ID }}
+      TG_API_HASH: ${{ secrets.API_HASH }}
+      # Several bots: separated with | or ,
+      TG_BOT_TOKENS: ${{ secrets.BOT_TOKENS }}
+      TG_CHAT_ID: ${{ secrets.CHAT_ID }}
+      # Tests never touch the channel's metadata marker / pinned message.
+      SYNC_META_TO_TG: "false"
+      BATCH_IDLE_SEC: "1"
+      READ_CACHE_MB: "64"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build test binary
+        run: CGO_ENABLED=0 go build -o tgwebdav ./cmd/tgwebdav
+
+      - name: Live test: default settings (unencrypted, dedup, trash)
+        run: |
+          DATA_DIR="$RUNNER_TEMP/live1" ./tgwebdav -livetest
+
+      - name: Live test: encrypted, encrypted metadata on disk
+        env:
+          ENCRYPTION_KEY: ci-only-passphrase-not-used-anywhere-else
+          ARGON2_MEMORY_MB: "64"
+        run: |
+          DATA_DIR="$RUNNER_TEMP/live2" ./tgwebdav -livetest
+
+      - name: Live test: trash off, lazy GC, dedup off
+        env:
+          TRASH_ENABLED: "false"
+          BATCH_GC_MODE: lazy
+          DEDUP_ENABLED: "false"
+        run: |
+          DATA_DIR="$RUNNER_TEMP/live3" ./tgwebdav -livetest
