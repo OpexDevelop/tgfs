@@ -60,6 +60,30 @@ func (f *FS) LiveSelfTest(ctx context.Context) error {
 		return fail("read small", err)
 	}
 
+	// 1b. Advisory size hint (how SFTP clients upload): a correct hint still uses the
+	// batching path, and an upload that outgrows its hint continues as a plain
+	// streamed message instead of buffering everything in RAM.
+	hinted := make([]byte, 200*1024+3)
+	overHint := make([]byte, 2*1024*1024+5)
+	if _, err := rand.Read(hinted); err != nil {
+		return fail("rand", err)
+	}
+	if _, err := rand.Read(overHint); err != nil {
+		return fail("rand", err)
+	}
+	if err := f.putWithHint(ctx, root+"/hinted.bin", hinted, int64(len(hinted))); err != nil {
+		return fail("write hinted", err)
+	}
+	if err := f.getAndCompare(ctx, root+"/hinted.bin", hinted); err != nil {
+		return fail("read hinted", err)
+	}
+	if err := f.putWithHint(ctx, root+"/over-hint.bin", overHint, 1000); err != nil {
+		return fail("write over hint", err)
+	}
+	if err := f.getAndCompare(ctx, root+"/over-hint.bin", overHint); err != nil {
+		return fail("read over hint", err)
+	}
+
 	// 2. Larger file through the streaming path (own message with a trailer slot).
 	if err := f.put(ctx, root+"/large.bin", large); err != nil {
 		return fail("write large", err)
@@ -134,7 +158,16 @@ func (f *FS) LiveSelfTest(ctx context.Context) error {
 
 // put writes content to path as a client with a known Content-Length would.
 func (f *FS) put(ctx context.Context, path string, content []byte) error {
-	w, err := f.OpenFile(WithExpectedSize(ctx, int64(len(content))), path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	return f.writeWith(WithExpectedSize(ctx, int64(len(content))), path, content)
+}
+
+// putWithHint writes content to path with only an advisory size hint (SFTP style).
+func (f *FS) putWithHint(ctx context.Context, path string, content []byte, hint int64) error {
+	return f.writeWith(WithSizeHint(ctx, hint), path, content)
+}
+
+func (f *FS) writeWith(ctx context.Context, path string, content []byte) error {
+	w, err := f.OpenFile(ctx, path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}

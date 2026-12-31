@@ -40,6 +40,7 @@ func main() {
 	gcMode := flag.String("gc-mode", "", "batch GC mode: compact (default) or lazy (never repack partially dead batches)")
 	trash := flag.String("trash", "", "enable/disable the recycle bin (true/false, default from config)")
 	livetest := flag.Bool("livetest", false, "run an end-to-end self-test against the configured Telegram channel and exit")
+	forceNewKey := flag.Bool("force-new-key", false, "start with an empty filesystem even if the channel metadata is encrypted with another key (old encrypted files stay unreadable)")
 	flag.Parse()
 
 	cfg := config.Default()
@@ -83,7 +84,7 @@ func main() {
 		cfg.WebDAVUser = *davUser
 	}
 	if *davPass != "" {
-		cfg.WebDAVPass = *davPass
+		cfg.WebDAVPASS = *davPass
 	}
 	if *readOnly {
 		cfg.ReadOnly = true
@@ -198,11 +199,14 @@ func main() {
 		// If starting without a local metadata.json, try restoring automatically from Telegram channel.
 		if !fs.HadLocalMetadata() && cfg.SyncMetaToTG {
 			if err := fs.RestoreFromTG(ctx); err != nil {
+				if errors.Is(err, vfs.ErrMetaKeyMismatch) && !*forceNewKey {
+					return fmt.Errorf("%v\n  use the original encryption key (encryption_key / encryption_key_file);\n  to deliberately start over with an empty filesystem in this channel run once with -force-new-key", err)
+				}
 				log.Printf("[meta-restore] warning: %v", err)
 			}
 		}
 
-		handler := webdavsrv.NewHandler(fs, cfg.WebDAVUser, cfg.WebDAVPass, &webdavsrv.HealthProvider{
+		handler := webdavsrv.NewHandler(fs, cfg.WebDAVUser, cfg.WebDAVPASS, &webdavsrv.HealthProvider{
 			Store: store,
 			FS:    fs,
 		})
@@ -240,7 +244,7 @@ func main() {
 			sftpServer := sftpsrv.New(cfg.SFTPListen, cfg.SFTPUser, cfg.SFTPPass, cfg.DataDir, fs)
 			go func() {
 				if err := sftpServer.ListenAndServe(ctx); err != nil {
-						errCh <- err
+					errCh <- err
 				}
 			}()
 		}
@@ -251,7 +255,7 @@ func main() {
 				encStatus = "on"
 			}
 			authStatus := "off"
-			if cfg.WebDAVUser != "" || cfg.WebDAVPass != "" {
+			if cfg.WebDAVUser != "" || cfg.WebDAVPASS != "" {
 				authStatus = "BasicAuth"
 			}
 			batchStatus := "off"

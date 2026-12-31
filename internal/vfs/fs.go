@@ -187,6 +187,10 @@ type FS struct {
 	dirty    bool
 	hadLocal bool
 
+	// metaPruneDone tells that orphaned metadata snapshots were already looked for
+	// once in this process (guarded by mu).
+	metaPruneDone bool
+
 	batchMu        sync.Mutex
 	activeBatches  []*activeBatch
 	nextBatchID    int64
@@ -262,6 +266,9 @@ func New(store *tgstore.Store, dataDir string, opts Options) (*FS, error) {
 	}
 
 	if err := f.load(); err != nil {
+		if errors.Is(err, tgcrypto.ErrAuthFailed) {
+			return nil, fmt.Errorf("%w\n  metadata.json was created with another encryption key: use the original encryption_key / encryption_key_file", err)
+		}
 		return nil, err
 	}
 
@@ -271,6 +278,9 @@ func New(store *tgstore.Store, dataDir string, opts Options) (*FS, error) {
 		if f.meta.KeyWrap != "" {
 			persist, err := ciph.AdoptWrap(f.meta.KeyWrap)
 			if err != nil {
+				if errors.Is(err, tgcrypto.ErrAuthFailed) {
+					return nil, fmt.Errorf("%w\n  the existing encrypted files belong to another encryption key: use the original encryption_key / encryption_key_file, or remove \"key_wrap\" from metadata.json to start over with the new key (those files will stay unreadable)", err)
+				}
 				return nil, err
 			}
 			if persist != "" {
@@ -511,6 +521,10 @@ func decodeMetadataSnapshot(raw []byte, ciph *tgcrypto.Cipher) (Metadata, error)
 	return m, nil
 }
 
+// ErrMetaKeyMismatch is returned by RestoreFromTG when the metadata snapshot in the
+// channel is sealed with an encryption key different from the configured one.
+var ErrMetaKeyMismatch = errors.New("channel metadata is encrypted with a different encryption key")
+
 // RestoreFromTG tries to restore metadata.json from the Telegram channel's description marker
 // (tgwebdav:meta=<msgID>) or pinned message when starting without a local database.
 func (f *FS) RestoreFromTG(ctx context.Context) error {
@@ -534,6 +548,7 @@ func (f *FS) RestoreFromTG(ctx context.Context) error {
 		return nil
 	}
 
+	keyMismatch := false
 	for _, msgID := range candidates {
 		raw, derr := f.store.DownloadAll(ctx, msgID)
 		if derr != nil {
@@ -542,6 +557,14 @@ func (f *FS) RestoreFromTG(ctx context.Context) error {
 		}
 		m, jerr := decodeMetadataSnapshot(raw, f.cipher)
 		if jerr != nil {
+			if tgcrypto.IsEncryptedHeader(raw) {
+				// The real index is right there but sealed with another key. Falling back
+				// to an empty filesystem would make every file vanish, and the next backup
+				// would replace the snapshots in the channel: refuse instead.
+				keyMismatch = true
+				log.Printf("[vfs] warning: metadata msg=%d is encrypted and cannot be opened: %v", msgID, jerr)
+				continue
+			}
 			log.Printf("[vfs] warning: msg=%d could not be decoded as tgwebdav metadata: %v", msgID, jerr)
 			continue
 		}
@@ -572,6 +595,9 @@ func (f *FS) RestoreFromTG(ctx context.Context) error {
 		return nil
 	}
 
+	if keyMismatch {
+		return fmt.Errorf("%w (use the original encryption_key / encryption_key_file)", ErrMetaKeyMismatch)
+	}
 	return nil
 }
 
@@ -803,6 +829,7 @@ func (f *FS) BackupMetadataToTG(ctx context.Context, force bool) error {
 	}
 
 	var toDelete []int
+	var pruneOrphans bool
 	f.mu.Lock()
 	f.meta.PrevMetaMsgID = prevID
 	f.meta.MetaMsgID = msgID
@@ -814,6 +841,11 @@ func (f *FS) BackupMetadataToTG(ctx context.Context, force bool) error {
 		f.meta.MetaHistory = append([]int(nil), f.meta.MetaHistory[excess:]...)
 	}
 	f.dirty = false
+	// Orphaned snapshots only appear when a previous run died between upload and save,
+	// so the channel history is scanned once per process start, plus whenever old
+	// snapshots were just trimmed.
+	pruneOrphans = !f.metaPruneDone || len(toDelete) > 0
+	f.metaPruneDone = true
 	_ = f.saveLocked(false)
 	f.mu.Unlock()
 
@@ -822,9 +854,11 @@ func (f *FS) BackupMetadataToTG(ctx context.Context, force bool) error {
 	}
 	log.Printf("[meta-sync] %s backed up to msg_id=%d (prev=%d, %d bytes)", fileName, msgID, prevID, len(payload))
 
-	// Remove stale/orphaned metadata snapshots left in the channel by crashes or
-	// earlier runs, keeping only the current and the previous one.
-	f.pruneMetadataSnapshots(ctx, msgID, prevID)
+	if pruneOrphans {
+		// Remove stale/orphaned metadata snapshots left in the channel by crashes or
+		// earlier runs, keeping only the current and the previous one.
+		f.pruneMetadataSnapshots(ctx, msgID, prevID)
+	}
 	return nil
 }
 
@@ -842,7 +876,9 @@ func (f *FS) pruneMetadataSnapshots(ctx context.Context, keep ...int) {
 		log.Printf("[meta-sync] warning: snapshot prune skipped: %v", err)
 		return
 	}
-	live := make(map[int]bool, len(keep)+2)
+	// The live set is read under the lock: a concurrent backup may be rotating these IDs.
+	f.mu.RLock()
+	live := make(map[int]bool, len(keep)+4)
 	for _, id := range keep {
 		live[id] = true
 	}
@@ -851,6 +887,7 @@ func (f *FS) pruneMetadataSnapshots(ctx context.Context, keep ...int) {
 	for _, id := range f.meta.MetaHistory {
 		live[id] = true
 	}
+	f.mu.RUnlock()
 
 	var stale []int
 	for _, d := range docs {
@@ -2012,6 +2049,8 @@ type batchWriteFile struct {
 	semHeld      bool
 	closed       bool
 	sizeIsHint   bool // expectedSize came from WithSizeHint: do not enforce it
+	// stream takes over when an upload outgrows its size hint (see Write).
+	stream *streamWriteFile
 }
 
 func newBatchWriteFile(ctx context.Context, f *FS, cleanPath string, expectedSize int64) *batchWriteFile {
@@ -2031,6 +2070,21 @@ func newBatchWriteFile(ctx context.Context, f *FS, cleanPath string, expectedSiz
 }
 
 func (w *batchWriteFile) Write(p []byte) (int, error) {
+	// The client size is only a hint: once the upload outgrows the batching limit the
+	// buffered bytes move to the streaming path instead of growing the RAM buffer.
+	if w.stream == nil && w.sizeIsHint &&
+		w.written+int64(len(p)) > int64(w.fs.opts.BatchMaxFileMB)*1024*1024 {
+		w.stream = newStreamWriteFile(w.ctx, w.fs, w.path, -1)
+		if _, err := w.stream.Write(w.buf.Bytes()); err != nil {
+			return 0, err
+		}
+		w.buf.Reset()
+	}
+	if w.stream != nil {
+		n, err := w.stream.Write(p)
+		w.written += int64(n)
+		return n, err
+	}
 	if !w.semHeld {
 		select {
 		case w.fs.batchUploadSem <- struct{}{}:
@@ -2059,6 +2113,9 @@ func (w *batchWriteFile) Close() error {
 	w.closed = true
 	if w.semHeld {
 		defer func() { <-w.fs.batchUploadSem }()
+	}
+	if w.stream != nil {
+		return w.stream.Close()
 	}
 
 	if w.ctx.Err() != nil || (!w.sizeIsHint && w.expectedSize > 0 && w.written < w.expectedSize) {

@@ -33,17 +33,15 @@ func (f *FS) ensureDirLocked(clean string) *Node {
 	for _, p := range splitPath(clean) {
 		next, ok := cur.Children[p]
 		if !ok || !next.IsDir {
-			if !ok {
-				next = &Node{Name: p, IsDir: true, ModTime: now, Children: make(map[string]*Node)}
-				cur.Children[p] = next
-			} else {
-				// A file occupies the trash path: move it aside so the trash can exist.
+			// The folder replaces the old entry first: when a file occupies the trash
+			// path, moving that file into the trash (below) must find the folder in
+			// place already, otherwise the move would recurse into itself forever.
+			cur.Children[p] = &Node{Name: p, IsDir: true, ModTime: now, Children: make(map[string]*Node)}
+			if ok {
 				f.moveToTrashLocked(next, p+"."+time.Now().Format("20060102-150405"))
-				next = &Node{Name: p, IsDir: true, ModTime: now, Children: make(map[string]*Node)}
-				cur.Children[p] = next
 			}
 		}
-		cur = next
+		cur = cur.Children[p]
 	}
 	return cur
 }
