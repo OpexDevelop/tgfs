@@ -248,18 +248,28 @@ func (v *vfsReaderAt) Close() error {
 	return v.f.Close()
 }
 
+// vfsWriterAt adapts the streaming VFS to pkg/sftp's io.WriterAt interface.
+// Only sequential writes (SFTP upload) are supported; an unexpected offset means the
+// client is trying to resume/sparse-write, which the streaming VFS cannot honor —
+// better to fail loudly than to silently corrupt the file.
 type vfsWriterAt struct {
-	mu sync.Mutex
-	f  interface {
+	mu   sync.Mutex
+	f    interface {
 		io.Writer
 		io.Closer
 	}
+	next int64
 }
 
-func (v *vfsWriterAt) WriteAt(p []byte, _ int64) (int, error) {
+func (v *vfsWriterAt) WriteAt(p []byte, off int64) (int, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.f.Write(p)
+	if off != v.next {
+		return 0, fmt.Errorf("sftp write at offset %d not supported (streaming filesystem, expected %d): use a full re-upload instead of resume", off, v.next)
+	}
+	n, err := v.f.Write(p)
+	v.next += int64(n)
+	return n, err
 }
 
 func (v *vfsWriterAt) Close() error {

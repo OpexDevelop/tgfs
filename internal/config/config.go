@@ -38,6 +38,9 @@ type Config struct {
 	BatchIdleSec        int      `json:"batch_idle_sec"`
 	BatchGCRatio        float64  `json:"batch_gc_ratio"`
 	BatchGCMinDeadMB    int      `json:"batch_gc_min_dead_mb"`
+	BatchGCMode         string   `json:"batch_gc_mode,omitempty"`
+	DedupEnabled        bool     `json:"dedup_enabled"`
+	UnifiedBatching     bool     `json:"unified_batching"`
 }
 
 // Default returns sensible defaults.
@@ -57,6 +60,9 @@ func Default() Config {
 		BatchIdleSec:        8,
 		BatchGCRatio:        0.85,
 		BatchGCMinDeadMB:    32,
+		BatchGCMode:         "compact",
+		DedupEnabled:        true,
+		UnifiedBatching:     true,
 	}
 }
 
@@ -148,6 +154,15 @@ func (c *Config) ApplyEnv() {
 	}
 	if v := os.Getenv("BATCH_ENABLED"); v != "" {
 		c.BatchEnabled = strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
+	}
+	if v := os.Getenv("DEDUP_ENABLED"); v != "" {
+		c.DedupEnabled = strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
+	}
+	if v := os.Getenv("UNIFIED_BATCHING"); v != "" {
+		c.UnifiedBatching = strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
+	}
+	if v := os.Getenv("BATCH_GC_MODE"); v != "" {
+		c.BatchGCMode = strings.TrimSpace(v)
 	}
 }
 
@@ -253,6 +268,9 @@ func (c *Config) Validate() error {
 	}
 	if c.BatchGCMinDeadMB < 0 {
 		c.BatchGCMinDeadMB = 32
+	}
+	if c.BatchGCMode != "lazy" && c.BatchGCMode != "compact" {
+		c.BatchGCMode = "compact"
 	}
 	if c.SFTPUser == "" {
 		c.SFTPUser = c.WebDAVUser
