@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -93,22 +94,81 @@ func extractFloodWait(err error) (time.Duration, bool) {
 	return 0, false
 }
 
+func isTransientNetErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return true
+	}
+	if rpcErr, ok := tgerr.As(err); ok {
+		if rpcErr.Code >= 500 || rpcErr.Code == -503 ||
+			strings.Contains(rpcErr.Type, "TIMEOUT") ||
+			strings.Contains(rpcErr.Type, "RPC_CALL_FAIL") ||
+			strings.Contains(rpcErr.Type, "WORKER_BUSY") ||
+			strings.Contains(rpcErr.Type, "INTERNAL") {
+			return true
+		}
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, sub := range []string{
+		"connection reset",
+		"broken pipe",
+		"closed network connection",
+		"i/o timeout",
+		"acquire connection",
+		"engine was closed",
+		"pool closed",
+		"eof",
+		"timeout",
+		"temporary failure",
+	} {
+		if strings.Contains(msg, sub) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m floodWaitMiddleware) Handle(next tg.Invoker) telegram.InvokeFunc {
 	return func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
 		var lastErr error
+		netRetries := 0
 		for attempt := 0; attempt < 30; attempt++ {
 			err := next.Invoke(ctx, input, output)
 			if err == nil {
 				return nil
 			}
 			lastErr = err
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return err
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
 			if d, ok := extractFloodWait(err); ok {
 				wait := d + 500*time.Millisecond
 				m.worker.setCooldown(wait)
 				log.Printf("[tgstore] bot#%d FLOOD_WAIT %v -> waiting %v (attempt %d/30)", m.worker.index, d, wait, attempt+1)
+				timer := time.NewTimer(wait)
+				select {
+				case <-timer.C:
+					continue
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				}
+			}
+			// Retry transient network drops / internal RPC timeouts (when caller ctx is still alive).
+			if (errors.Is(err, context.DeadlineExceeded) || isTransientNetErr(err)) && netRetries < 12 {
+				netRetries++
+				wait := time.Duration(1<<min(netRetries-1, 4)) * time.Second
+				if wait > 15*time.Second {
+					wait = 15 * time.Second
+				}
+				log.Printf("[tgstore] bot#%d transient error (%v) -> retry %d/12 in %v", m.worker.index, err, netRetries, wait)
 				timer := time.NewTimer(wait)
 				select {
 				case <-timer.C:
@@ -382,7 +442,23 @@ func (b *botWorker) uploadSingleStream(ctx context.Context, r io.Reader, expecte
 		ForceFile(true)
 
 	sender := message.NewSender(b.api)
-	updates, err := sender.To(b.peer).Media(ctx, doc)
+	var updates tg.UpdatesClass
+	for attempt := 0; attempt < 5; attempt++ {
+		updates, err = sender.To(b.peer).Media(ctx, doc)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil || !isTransientNetErr(err) {
+			break
+		}
+		wait := time.Duration(attempt+1) * 2 * time.Second
+		log.Printf("[tgstore] bot#%d sendMedia %s retry %d/5 in %v: %v", b.index, fileName, attempt+1, wait, err)
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return UploadedPart{}, ctx.Err()
+		}
+	}
 	if err != nil {
 		return UploadedPart{}, fmt.Errorf("send document %s: %w", fileName, err)
 	}
@@ -1572,20 +1648,30 @@ func (s *Store) ReadRangeNoCache(ctx context.Context, msgID int, offset int64, l
 	return out, nil
 }
 
+const batchStreamQueueCap = 32 * 1024 * 1024 // 32 MiB bounded async queue per active batch
+
 // BatchStream lets callers stream multiple small files sequentially into a single Telegram message
-// using MTProto's streaming UploadSaveBigFilePart (FileTotalParts = -1), with zero disk buffering.
+// using MTProto's streaming UploadSaveBigFilePart (FileTotalParts = -1), with a bounded in-memory
+// queue so WebDAV PUT Close() returns immediately instead of blocking until slow cellular links drain.
 type BatchStream struct {
 	store   *Store
 	worker  *botWorker
 	pw      *io.PipeWriter
 	doneCh  chan batchCommitResult
 	written atomic.Int64
-	closed  bool
+
+	qMu       sync.Mutex
+	qCond     *sync.Cond
+	queue     [][]byte
+	queued    int64
+	qClosed   bool
+	qAbortErr error
+	pumpDone  chan struct{}
 }
 
 type batchCommitResult struct {
 	msgID int
-	err  error
+	err   error
 }
 
 // StartBatch opens a new streaming batch upload pinned to one alive bot in the pool.
@@ -1596,15 +1682,69 @@ func (s *Store) StartBatch(batchName, caption string) (*BatchStream, error) {
 	}
 	pr, pw := io.Pipe()
 	bs := &BatchStream{
-		store:  s,
-		worker: w,
-		pw:     pw,
-		doneCh: make(chan batchCommitResult, 1),
+		store:    s,
+		worker:   w,
+		pw:       pw,
+		doneCh:   make(chan batchCommitResult, 1),
+		pumpDone: make(chan struct{}),
 	}
+	bs.qCond = sync.NewCond(&bs.qMu)
+
+	// Pump queued slices asynchronously into the MTProto upload pipe.
+	go func() {
+		defer close(bs.pumpDone)
+		for {
+			bs.qMu.Lock()
+			for len(bs.queue) == 0 && !bs.qClosed {
+				bs.qCond.Wait()
+			}
+			if bs.qAbortErr != nil {
+				err := bs.qAbortErr
+				bs.queue = nil
+				bs.queued = 0
+				bs.qCond.Broadcast()
+				bs.qMu.Unlock()
+				_ = pw.CloseWithError(err)
+				return
+			}
+			if len(bs.queue) == 0 && bs.qClosed {
+				bs.qMu.Unlock()
+				_ = pw.Close()
+				return
+			}
+			chunk := bs.queue[0]
+			bs.queue = bs.queue[1:]
+			bs.queued -= int64(len(chunk))
+			bs.qCond.Broadcast()
+			bs.qMu.Unlock()
+
+			if _, werr := pw.Write(chunk); werr != nil {
+				bs.qMu.Lock()
+				if bs.qAbortErr == nil {
+					bs.qAbortErr = werr
+				}
+				bs.qClosed = true
+				bs.queue = nil
+				bs.queued = 0
+				bs.qCond.Broadcast()
+				bs.qMu.Unlock()
+				_ = pw.CloseWithError(werr)
+				return
+			}
+		}
+	}()
+
 	go func() {
 		part, err := w.uploadSingleStream(s.runCtx, pr, -1, batchName, caption)
 		if err != nil {
 			_ = pr.CloseWithError(err)
+			bs.qMu.Lock()
+			if bs.qAbortErr == nil {
+				bs.qAbortErr = err
+			}
+			bs.qClosed = true
+			bs.qCond.Broadcast()
+			bs.qMu.Unlock()
 			bs.doneCh <- batchCommitResult{err: err}
 			return
 		}
@@ -1614,11 +1754,35 @@ func (s *Store) StartBatch(batchName, caption string) (*BatchStream, error) {
 	return bs, nil
 }
 
-// Write appends bytes to the active streaming batch.
+// Write enqueues bytes for asynchronous streaming into Telegram. Blocks only if the
+// 32 MiB per-batch buffer is already full, preventing WebDAV client read timeouts on 4G.
 func (b *BatchStream) Write(p []byte) (int, error) {
-	n, err := b.pw.Write(p)
-	b.written.Add(int64(n))
-	return n, err
+	if len(p) == 0 {
+		return 0, nil
+	}
+	cp := make([]byte, len(p))
+	copy(cp, p)
+
+	b.qMu.Lock()
+	for b.queued >= batchStreamQueueCap && !b.qClosed {
+		b.qCond.Wait()
+	}
+	if b.qAbortErr != nil {
+		err := b.qAbortErr
+		b.qMu.Unlock()
+		return 0, err
+	}
+	if b.qClosed {
+		b.qMu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	b.queue = append(b.queue, cp)
+	b.queued += int64(len(cp))
+	b.qCond.Signal()
+	b.qMu.Unlock()
+
+	b.written.Add(int64(len(p)))
+	return len(p), nil
 }
 
 // Written returns the total number of bytes appended to this batch so far (safe for concurrent readers).
@@ -1634,13 +1798,19 @@ func (b *BatchStream) BotID() int64 {
 	return b.worker.botID
 }
 
-// Commit finishes the streaming batch, sends the single Telegram document message, and returns its message ID.
+// Commit finishes the streaming batch, drains all queued bytes to Telegram, sends the single
+// document message, and returns its message ID.
 func (b *BatchStream) Commit() (int, error) {
-	if b.closed {
+	b.qMu.Lock()
+	if b.qClosed && b.qAbortErr == nil {
+		b.qMu.Unlock()
 		return 0, fmt.Errorf("batch already closed")
 	}
-	b.closed = true
-	_ = b.pw.Close()
+	b.qClosed = true
+	b.qCond.Broadcast()
+	b.qMu.Unlock()
+
+	<-b.pumpDone
 	res := <-b.doneCh
 	if res.err == nil && b.store != nil && b.worker != nil {
 		b.store.SetMessageOwner(res.msgID, b.worker.botID)
@@ -1650,14 +1820,21 @@ func (b *BatchStream) Commit() (int, error) {
 
 // Abort cancels an uncommitted streaming batch.
 func (b *BatchStream) Abort(err error) {
-	if b.closed {
-		return
-	}
-	b.closed = true
 	if err == nil {
 		err = context.Canceled
 	}
+	b.qMu.Lock()
+	if b.qClosed && b.qAbortErr != nil {
+		b.qMu.Unlock()
+		return
+	}
+	b.qAbortErr = err
+	b.qClosed = true
+	b.qCond.Broadcast()
+	b.qMu.Unlock()
+
 	_ = b.pw.CloseWithError(err)
+	<-b.pumpDone
 	<-b.doneCh
 }
 

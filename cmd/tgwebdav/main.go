@@ -243,7 +243,9 @@ func main() {
 		return
 	}
 
-	err = store.Run(ctx, func(ctx context.Context) error {
+	storeCtx, cancelStore := context.WithCancel(context.Background())
+	defer cancelStore()
+	err = store.Run(storeCtx, func(runCtx context.Context) error {
 		// Start single background GC worker for batch compaction and the recycle-bin sweeper.
 		fs.StartGCWorker(ctx)
 		fs.StartTrashSweeper(ctx)
@@ -364,20 +366,23 @@ func main() {
 		select {
 		case <-ctx.Done():
 			log.Printf("[tgwebdav] shutting down...")
+			sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			shutdownErr := srv.Shutdown(sctx)
+			cancel()
 			if err := fs.FlushActiveBatch(); err != nil {
 				log.Printf("[batch] shutdown flush error: %v", err)
 			}
 			if cfg.SyncMetaToTG {
-				bctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				bctx, bcancel := context.WithTimeout(runCtx, 30*time.Second)
 				if err := fs.BackupMetadataToTG(bctx, false); err != nil {
 					log.Printf("[meta-sync] shutdown backup error: %v", err)
 				}
-				cancel()
+				bcancel()
 			}
-			sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			return srv.Shutdown(sctx)
+			cancelStore()
+			return shutdownErr
 		case err := <-errCh:
+			cancelStore()
 			return err
 		}
 	})

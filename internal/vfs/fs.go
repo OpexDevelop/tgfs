@@ -193,10 +193,6 @@ type FS struct {
 	dirty    bool
 	hadLocal bool
 
-	// metaPruneDone tells that orphaned metadata snapshots were already looked for
-	// once in this process (guarded by mu).
-	metaPruneDone bool
-
 	batchMu        sync.Mutex
 	activeBatches  []*activeBatch
 	nextBatchID    int64
@@ -214,6 +210,12 @@ type FS struct {
 	gcMu     sync.Mutex
 	gcQueued map[int]bool
 	gcQueue  chan int
+
+	// Tracks large stream uploads that already received 100% of bytes from the WebDAV client
+	// and are finishing their final Telegram sendMedia asynchronously so slow cellular links
+	// never trigger a client readTimeout at 100%.
+	pendingMu      sync.Mutex
+	pendingUploads map[string]chan struct{}
 }
 
 // New creates or loads the virtual filesystem from dataDir/metadata.json.
@@ -270,6 +272,7 @@ func New(store *tgstore.Store, dataDir string, opts Options) (*FS, error) {
 		pendingDeletes:  make(map[int]bool),
 		gcQueued:        make(map[int]bool),
 		gcQueue:         make(chan int, 256),
+		pendingUploads:  make(map[string]chan struct{}),
 	}
 
 	// If vault.header exists locally, unlock the master key before loading metadata
@@ -677,7 +680,6 @@ func (f *FS) RestoreFromTG(ctx context.Context) error {
 		}
 		log.Printf("[vfs] restored metadata.json from Telegram msg_id=%d (updated_at=%s)",
 			msgID, m.UpdatedAt.Format(time.RFC3339))
-		f.pruneMetadataSnapshots(ctx)
 		return nil
 	}
 
@@ -917,7 +919,6 @@ func (f *FS) BackupMetadataToTG(ctx context.Context, force bool) error {
 	}
 
 	var toDelete []int
-	var pruneOrphans bool
 	f.mu.Lock()
 	f.meta.PrevMetaMsgID = prevID
 	f.meta.MetaMsgID = msgID
@@ -929,69 +930,16 @@ func (f *FS) BackupMetadataToTG(ctx context.Context, force bool) error {
 		f.meta.MetaHistory = append([]int(nil), f.meta.MetaHistory[excess:]...)
 	}
 	f.dirty = false
-	// Orphaned snapshots only appear when a previous run died between upload and save,
-	// so the channel history is scanned once per process start, plus whenever old
-	// snapshots were just trimmed.
-	pruneOrphans = !f.metaPruneDone || len(toDelete) > 0
-	f.metaPruneDone = true
 	_ = f.saveLocked(false)
 	f.mu.Unlock()
 
 	if len(toDelete) > 0 {
-		_ = f.store.DeleteMessages(ctx, toDelete)
+		if err := f.safeDeleteMessagesSync(ctx, toDelete); err != nil {
+			log.Printf("[meta-sync] warning: failed to delete %d old snapshot(s): %v", len(toDelete), err)
+		}
 	}
 	log.Printf("[meta-sync] %s backed up to msg_id=%d (prev=%d, %d bytes)", fileName, msgID, prevID, len(payload))
-
-	if pruneOrphans {
-		// Remove stale/orphaned metadata snapshots left in the channel by crashes or
-		// earlier runs, keeping only the current and the previous one.
-		f.pruneMetadataSnapshots(ctx, msgID, prevID)
-	}
 	return nil
-}
-
-// metaSnapshotPrefix matches the document names used for metadata backups.
-const metaSnapshotPrefix = "metadata.json"
-
-// pruneMetadataSnapshots deletes every metadata snapshot message from the channel
-// except the live ones. It scans only the most recent messages (snapshots are frequent).
-func (f *FS) pruneMetadataSnapshots(ctx context.Context, keep ...int) {
-	if f.store == nil {
-		return
-	}
-	docs, err := f.store.ListRecentDocuments(ctx, 100)
-	if err != nil {
-		log.Printf("[meta-sync] warning: snapshot prune skipped: %v", err)
-		return
-	}
-	// The live set is read under the lock: a concurrent backup may be rotating these IDs.
-	f.mu.RLock()
-	live := make(map[int]bool, len(keep)+4)
-	for _, id := range keep {
-		live[id] = true
-	}
-	live[f.meta.MetaMsgID] = true
-	live[f.meta.PrevMetaMsgID] = true
-	for _, id := range f.meta.MetaHistory {
-		live[id] = true
-	}
-	f.mu.RUnlock()
-
-	var stale []int
-	for _, d := range docs {
-		if live[d.MsgID] || !strings.HasPrefix(d.FileName, metaSnapshotPrefix) {
-			continue
-		}
-		stale = append(stale, d.MsgID)
-	}
-	if len(stale) == 0 {
-		return
-	}
-	if err := f.safeDeleteMessagesSync(ctx, stale); err != nil {
-		log.Printf("[meta-sync] warning: failed to delete %d stale snapshot(s): %v", len(stale), err)
-		return
-	}
-	log.Printf("[meta-sync] deleted %d stale metadata snapshot(s)", len(stale))
 }
 
 // safeDeleteMessagesSync deletes messages when no reader holds them and reports the result
@@ -1575,7 +1523,56 @@ func (f *FS) FlushActiveBatch() error {
 			firstErr = err
 		}
 	}
+	f.waitAllPendingUploads()
 	return firstErr
+}
+
+func (f *FS) registerPendingUpload(cleanPath string) chan struct{} {
+	ch := make(chan struct{})
+	f.pendingMu.Lock()
+	f.pendingUploads[cleanPath] = ch
+	f.pendingMu.Unlock()
+	return ch
+}
+
+func (f *FS) finishPendingUpload(cleanPath string, ch chan struct{}) {
+	f.pendingMu.Lock()
+	if f.pendingUploads[cleanPath] == ch {
+		delete(f.pendingUploads, cleanPath)
+	}
+	f.pendingMu.Unlock()
+	close(ch)
+}
+
+func (f *FS) waitPendingUpload(ctx context.Context, cleanPath string) error {
+	f.pendingMu.Lock()
+	ch := f.pendingUploads[cleanPath]
+	f.pendingMu.Unlock()
+	if ch == nil {
+		return nil
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (f *FS) waitAllPendingUploads() {
+	for {
+		f.pendingMu.Lock()
+		var ch chan struct{}
+		for _, c := range f.pendingUploads {
+			ch = c
+			break
+		}
+		f.pendingMu.Unlock()
+		if ch == nil {
+			return
+		}
+		<-ch
+	}
 }
 
 // flushBatch commits one open batch. It takes the batch's appMu (waiting for any
@@ -2040,6 +2037,9 @@ func (f *FS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode)
 		if err := f.FlushActiveBatch(); err != nil {
 			return nil, err
 		}
+	}
+	if err := f.waitPendingUpload(ctx, clean); err != nil {
+		return nil, err
 	}
 
 	f.mu.RLock()
@@ -2506,12 +2506,16 @@ type streamWriteFile struct {
 	hasher       hash.Hash
 
 	pw     *io.PipeWriter
-	doneCh chan uploadResult
-	closed bool
+	cancelUpload context.CancelFunc
+	doneCh       chan uploadResult
+	closed       bool
 }
 
 func newStreamWriteFile(ctx context.Context, f *FS, cleanPath string, expectedSize int64) *streamWriteFile {
 	pr, pw := io.Pipe()
+	// Detach uploadCtx from the HTTP request context so once 100% of bytes are received,
+	// slow Telegram finalization cannot be aborted by a short mobile client readTimeout.
+	uploadCtx, cancelUpload := context.WithCancel(context.Background())
 	w := &streamWriteFile{
 		ctx:          ctx,
 		fs:           f,
@@ -2521,9 +2525,10 @@ func newStreamWriteFile(ctx context.Context, f *FS, cleanPath string, expectedSi
 		mtime:        time.Now().UTC(),
 		hasher:       sha256.New(),
 		pw:           pw,
+		cancelUpload: cancelUpload,
 		doneCh:       make(chan uploadResult, 1),
 	}
-	go streamWriteUpload(ctx, f, w, pr)
+	go streamWriteUpload(uploadCtx, f, w, pr)
 	return w
 }
 
@@ -2547,11 +2552,14 @@ func (w *streamWriteFile) Close() error {
 	}
 	w.closed = true
 
-	if w.ctx.Err() != nil || (w.expectedSize > 0 && w.written < w.expectedSize) {
+	// Treat the upload as incomplete only if fewer bytes than expected arrived (or unknown-size upload was canceled).
+	incomplete := (w.expectedSize > 0 && w.written < w.expectedSize) || (w.expectedSize <= 0 && w.ctx.Err() != nil)
+	if incomplete {
 		abortErr := w.ctx.Err()
 		if abortErr == nil {
 			abortErr = io.ErrUnexpectedEOF
 		}
+		w.cancelUpload()
 		_ = w.pw.CloseWithError(abortErr)
 		res := <-w.doneCh
 		if res.err != nil {
@@ -2561,12 +2569,58 @@ func (w *streamWriteFile) Close() error {
 	}
 
 	_ = w.pw.Close()
-	res := <-w.doneCh
+	sumHex := hex.EncodeToString(w.hasher.Sum(nil))
+
+	// Wait briefly for fast Telegram finalization; if slow cellular upload is still finishing
+	// the last chunks / sendMedia, hand off finalization to a background goroutine so mobile
+	// WebDAV clients receive 201 Created instead of timing out at 100%.
+	select {
+	case res := <-w.doneCh:
+		w.cancelUpload()
+		return w.commitUploadResult(res, sumHex)
+	case <-time.After(4 * time.Second):
+		ch := w.fs.registerPendingUpload(w.path)
+		// Place a placeholder node so PROPFIND sees the file immediately while finalization finishes.
+		w.fs.mu.Lock()
+		if parent, base, ok := w.fs.lookupParentLocked(w.path); ok {
+			if _, exists := parent.Children[base]; !exists {
+				parent.Children[base] = &Node{
+					Name:      base,
+					IsDir:     false,
+					Size:      w.written,
+					Encrypted: w.fs.cipher != nil,
+					SHA256:    sumHex,
+					ModTime:   time.Now().UTC(),
+				}
+			}
+		}
+		w.fs.mu.Unlock()
+		go func() {
+			defer w.fs.finishPendingUpload(w.path, ch)
+			defer w.cancelUpload()
+			res := <-w.doneCh
+			if err := w.commitUploadResult(res, sumHex); err != nil {
+				log.Printf("[stream] ERROR async finalize %s: %v", w.path, err)
+				// Remove uncommitted placeholder node on failure.
+				w.fs.mu.Lock()
+				if parent, base, ok := w.fs.lookupParentLocked(w.path); ok {
+					if n, exists := parent.Children[base]; exists && len(n.Parts) == 0 {
+						delete(parent.Children, base)
+					}
+				}
+				w.fs.mu.Unlock()
+				return
+			}
+			log.Printf("[stream] finalized %s (%d bytes)", w.path, w.written)
+		}()
+		return nil
+	}
+}
+
+func (w *streamWriteFile) commitUploadResult(res uploadResult, sumHex string) error {
 	if res.err != nil {
 		return fmt.Errorf("upload %s to telegram: %w", w.path, res.err)
 	}
-
-	sumHex := hex.EncodeToString(w.hasher.Sum(nil))
 	now := time.Now().UTC()
 
 	// Post-upload dedup: if identical content already exists, point the new node at the

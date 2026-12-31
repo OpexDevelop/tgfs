@@ -8,8 +8,11 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/net/webdav"
 
@@ -33,13 +36,13 @@ type HealthProvider struct {
 func NewHandler(fs webdav.FileSystem, user, pass string, health *HealthProvider) http.Handler {
 	dav := &webdav.Handler{
 		FileSystem: fs,
-		LockSystem: webdav.NewMemLS(),
+		LockSystem: &nopLockSystem{},
 		Logger: func(r *http.Request, err error) {
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) && r.Method == "PROPFIND" {
 					return
 				}
-				if errors.Is(err, context.Canceled) {
+				if errors.Is(err, context.Canceled) && r.Method != http.MethodPut {
 					return
 				}
 				log.Printf("[webdav] %s %s -> error: %v", r.Method, r.URL.Path, err)
@@ -133,4 +136,28 @@ func handleServerCopy(w http.ResponseWriter, r *http.Request, copier ServerCopie
 	} else {
 		w.WriteHeader(http.StatusCreated)
 	}
+}
+
+// nopLockSystem implements webdav.LockSystem without blocking overlapping PUT retries.
+// Mobile WebDAV clients frequently retry a PUT over slow cellular networks while the
+// previous upload is still flushing to Telegram; webdav.NewMemLS() rejects those retries
+// with HTTP 423 Locked, whereas vfs.FS already handles concurrent writes atomically.
+type nopLockSystem struct {
+	seq atomic.Uint64
+}
+
+func (n *nopLockSystem) Confirm(time.Time, string, string, ...webdav.Condition) (func(), error) {
+	return func() {}, nil
+}
+
+func (n *nopLockSystem) Create(time.Time, webdav.LockDetails) (string, error) {
+	return fmt.Sprintf("urn:uuid:tgfs-lock-%d", n.seq.Add(1)), nil
+}
+
+func (n *nopLockSystem) Refresh(_ time.Time, _ string, duration time.Duration) (webdav.LockDetails, error) {
+	return webdav.LockDetails{Duration: duration}, nil
+}
+
+func (n *nopLockSystem) Unlock(time.Time, string) error {
+	return nil
 }
