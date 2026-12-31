@@ -84,7 +84,7 @@ func main() {
 		cfg.WebDAVUser = *davUser
 	}
 	if *davPass != "" {
-		cfg.WebDAVPASS = *davPass
+		cfg.WebDAVPass = *davPass
 	}
 	if *readOnly {
 		cfg.ReadOnly = true
@@ -206,7 +206,7 @@ func main() {
 			}
 		}
 
-		handler := webdavsrv.NewHandler(fs, cfg.WebDAVUser, cfg.WebDAVPASS, &webdavsrv.HealthProvider{
+		handler := webdavsrv.NewHandler(fs, cfg.WebDAVUser, cfg.WebDAVPass, &webdavsrv.HealthProvider{
 			Store: store,
 			FS:    fs,
 		})
@@ -255,7 +255,7 @@ func main() {
 				encStatus = "on"
 			}
 			authStatus := "off"
-			if cfg.WebDAVUser != "" || cfg.WebDAVPASS != "" {
+			if cfg.WebDAVUser != "" || cfg.WebDAVPass != "" {
 				authStatus = "BasicAuth"
 			}
 			batchStatus := "off"
