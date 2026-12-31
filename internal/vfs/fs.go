@@ -49,7 +49,7 @@ type Options struct {
 	EncryptionKey    string
 	ReadOnly         bool
 	SyncMetaToTG     bool
-	BatchEnabled     bool
+	BatchEnabled    bool
 	BatchSyncCommit  bool
 	BatchMaxFileMB   int
 	BatchMaxSizeMB   int
@@ -57,9 +57,9 @@ type Options struct {
 	BatchGCRatio     float64
 	BatchGCMinDeadMB int
 	// BatchGCMode controls what happens with partially dead batches:
-//   "compact" (default) repacks live slices into a fresh pack when the ratio
-//   threshold is reached; "lazy" never repacks (dead bytes stay in the pack until
-//   all its files are deleted, minimizing upload bandwidth usage).
+	//   "compact" (default) repacks live slices into a fresh pack when the ratio
+	//   threshold is reached; "lazy" never repacks (dead bytes stay in the pack until
+	//   all its files are deleted, minimizing upload bandwidth usage).
 	BatchGCMode string
 	// DedupEnabled reuses Telegram parts of an identical (same SHA256, size and
 	// encryption state) existing file instead of uploading again.
@@ -103,7 +103,7 @@ type Node struct {
 type BatchMeta struct {
 	MessageID  int   `json:"message_id"`
 	TotalSize  int64 `json:"total_size"`
-	DeadBytes  int64 `json:"dead_bytes"
+	DeadBytes  int64 `json:"dead_bytes"`
 	TotalFiles int   `json:"total_files"`
 	DeadFiles  int   `json:"dead_files"`
 }
@@ -286,7 +286,7 @@ func (f *FS) Stats() FSStats {
 		DedupHits:       dedupHits,
 		DedupSavedBytes: dedupSaved,
 		ReadOnly:        f.opts.ReadOnly,
-		Encrypted:       f.opts.EncryptionKey != "",
+		Encrypted:        f.opts.EncryptionKey != "",
 	}
 }
 
@@ -518,7 +518,7 @@ func (f *FS) RecoverFromChannel(ctx context.Context, limit int) (int, error) {
 		}
 		batches[d.MsgID] = &BatchMeta{
 			MessageID:  d.MsgID,
-			TotalSize:  d.Size,
+			TotalSize: d.Size,
 			TotalFiles: len(tr.Files),
 		}
 		// Be gentle with Telegram rate limits while scanning history.
@@ -1337,9 +1337,9 @@ func (f *FS) flushBatch(b *activeBatch) error {
 			if parent, base, ok := f.lookupParentLocked(pf.path); ok {
 				if n, exists := parent.Children[base]; exists && n.PendingBatchID == b.id {
 					if len(n.Parts) == 0 {
-							delete(parent.Children, base)
+						delete(parent.Children, base)
 					} else {
-							n.PendingBatchID = 0
+						n.PendingBatchID = 0
 					}
 				}
 			}
@@ -1737,7 +1737,7 @@ type dirHandle struct {
 
 func (d *dirHandle) Close() error                   { return nil }
 func (d *dirHandle) Read([]byte) (int, error)       { return 0, os.ErrInvalid }
-func (d *dirHandle) Write([]byte) (int, error)     { return 0, os.ErrInvalid }
+func (d *dirHandle) Write([]byte) (int, error)      { return 0, os.ErrInvalid }
 func (d *dirHandle) Seek(int64, int) (int64, error) { return 0, os.ErrInvalid }
 func (d *dirHandle) Stat() (os.FileInfo, error)     { return d.info, nil }
 func (d *dirHandle) Readdir(count int) ([]os.FileInfo, error) {
@@ -2052,7 +2052,7 @@ func streamWriteUpload(ctx context.Context, f *FS, w *streamWriteFile, pr *io.Pi
 						Encrypted: encrypted,
 						SHA256:    hex.EncodeToString(w.hasher.Sum(nil)),
 						ModTime:   w.mtime.Unix(),
-						}},
+					}},
 				}
 				return BuildUnifiedTrailerSlot(tr, f.opts.EncryptionKey, UnifiedTrailerSlotSize)
 			},
