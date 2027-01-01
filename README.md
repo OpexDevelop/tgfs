@@ -42,10 +42,10 @@
 
 ```bash
 # Текущая ОС
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tgfs ./cmd/tgwebdav
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tgfs ./cmd/tgfs
 
 # Android arm64 (Termux)
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tgwebdav-android-arm64 ./cmd/tgwebdav
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tgfs-android-arm64 ./cmd/tgfs
 ```
 
 ### 3. Настройка и запуск
@@ -81,8 +81,8 @@ chmod 600 data/enc.key
 Запуск:
 
 ```bash
-chmod +x ./tgwebdav-android-arm64
-./tgwebdav-android-arm64 -config ./config.json
+chmod +x ./tgfs-android-arm64
+./tgfs-android-arm64 -config ./config.json
 ```
 
 ## Подключение
@@ -146,3 +146,7 @@ dav.example.com {
 ```
 
 > После смены пароля не забудьте обновить `encryption_key` (или `encryption_key_file`) перед следующим запуском.
+
+## Лицензия
+
+Проект распространяется под лицензией [GNU AGPL-3.0](LICENSE).

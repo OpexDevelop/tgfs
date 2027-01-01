@@ -1,4 +1,4 @@
-module tgwebdav
+module tgfs
 
 go 1.27.5
 
@@ -6,6 +6,7 @@ require (
 	github.com/gotd/td v0.180.0
 	github.com/klauspost/compress v1.21.0
 	github.com/pkg/sftp v1.13.13
+	go.etcd.io/bbolt v1.5.1
 	golang.org/x/crypto v0.61.0
 	golang.org/x/net v0.65.0
 )

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"tgwebdav/internal/tgstore"
+	"tgfs/internal/tgstore"
 )
 
 // cloneNodeLocked creates an independent metadata copy of src sharing the same Telegram Parts (zero-copy).

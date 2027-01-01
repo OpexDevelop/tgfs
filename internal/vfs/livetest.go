@@ -12,13 +12,13 @@ import (
 	"strings"
 	"time"
 
-	"tgwebdav/internal/tgstore"
+	"tgfs/internal/tgstore"
 )
 
 // LiveSelfTest exercises the real Telegram store end to end inside a temporary folder:
 // small-file batching, streamed upload with trailer, deduplication, range reads, rename,
 // copy and deletion (through the recycle bin when enabled). The folder is removed afterwards.
-// It returns the first failure with the step name, so `tgwebdav -livetest` can exit non-zero.
+// It returns the first failure with the step name, so `tgfs -livetest` can exit non-zero.
 func (f *FS) LiveSelfTest(ctx context.Context) error {
 	if f.store == nil {
 		return fmt.Errorf("telegram store is not available")
@@ -90,6 +90,9 @@ func (f *FS) LiveSelfTest(ctx context.Context) error {
 	}
 	if err := f.getAndCompare(ctx, root+"/large.bin", large); err != nil {
 		return fail("read large", err)
+	}
+	if err := f.FlushActiveBatch(); err != nil {
+		return fail("flush", err)
 	}
 	if err := f.checkTrailer(root + "/large.bin"); err != nil {
 		return fail("trailer", err)

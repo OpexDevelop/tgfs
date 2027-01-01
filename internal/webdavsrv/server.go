@@ -16,8 +16,8 @@ import (
 
 	"golang.org/x/net/webdav"
 
-	"tgwebdav/internal/tgstore"
-	"tgwebdav/internal/vfs"
+	"tgfs/internal/tgstore"
+	"tgfs/internal/vfs"
 )
 
 // ServerCopier is implemented by vfs.FS to handle WebDAV COPY server-side without re-uploading.
@@ -94,7 +94,7 @@ func NewHandler(fs webdav.FileSystem, user, pass string, health *HealthProvider)
 		userOK := subtle.ConstantTimeCompare([]byte(u), []byte(user)) == 1
 		passOK := subtle.ConstantTimeCompare([]byte(p), []byte(pass)) == 1
 		if !ok || !userOK || !passOK {
-			w.Header().Set("WWW-Authenticate", `Basic realm="tgwebdav"`)
+			w.Header().Set("WWW-Authenticate", `Basic realm="tgfs"`)
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}

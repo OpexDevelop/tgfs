@@ -35,7 +35,7 @@ jobs:
           mkdir -p dist
           GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
             go build -trimpath -ldflags="-s -w" \
-            -o dist/tgwebdav-android-arm64 ./cmd/tgwebdav
+            -o dist/tgfs-android-arm64 ./cmd/tgfs
 
       - name: Package current source code
         run: |
@@ -51,7 +51,7 @@ jobs:
       - name: Upload artifacts (binary + source zip + checksums)
         uses: actions/upload-artifact@v4
         with:
-          name: tgwebdav-android-arm64
+          name: tgfs-android-arm64
           path: dist/
           if-no-files-found: error
 
@@ -88,18 +88,18 @@ jobs:
           cache: true
 
       - name: Build test binary
-        run: CGO_ENABLED=0 go build -o tgwebdav ./cmd/tgwebdav
+        run: CGO_ENABLED=0 go build -o tgfs ./cmd/tgfs
 
       - name: "Live test: default settings (unencrypted, dedup, trash)"
         run: |
-          DATA_DIR="$RUNNER_TEMP/live1" ./tgwebdav -livetest
+          DATA_DIR="$RUNNER_TEMP/live1" ./tgfs -livetest
 
       - name: "Live test: encrypted, encrypted metadata on disk"
         env:
           ENCRYPTION_KEY: ci-only-passphrase-not-used-anywhere-else
           ARGON2_MEMORY_MB: "64"
         run: |
-          DATA_DIR="$RUNNER_TEMP/live2" ./tgwebdav -livetest
+          DATA_DIR="$RUNNER_TEMP/live2" ./tgfs -livetest
 
       - name: "Live test: trash off, lazy GC, dedup off"
         env:
@@ -107,4 +107,4 @@ jobs:
           BATCH_GC_MODE: lazy
           DEDUP_ENABLED: "false"
         run: |
-          DATA_DIR="$RUNNER_TEMP/live3" ./tgwebdav -livetest
+          DATA_DIR="$RUNNER_TEMP/live3" ./tgfs -livetest

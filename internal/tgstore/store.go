@@ -43,7 +43,7 @@ const (
 	minSendInterval = 1100 * time.Millisecond
 )
 
-var metaHintRe = regexp.MustCompile(`tgwebdav:meta=(\d+)`)
+var metaHintRe = regexp.MustCompile(`tgfs:meta=(\d+)`)
 
 // UploadedPart identifies a slice [Offset, Offset+Size) inside a Telegram message document.
 // For standalone files, Offset is 0; for batched small files, Offset points to the file inside the batch blob.
@@ -1087,7 +1087,7 @@ func (s *Store) GetChannelMetaHint(ctx context.Context) (aboutMsgID int, pinnedM
 	return aboutMsgID, pinnedMsgID, about, nil
 }
 
-// UpdateChannelMetaHint writes "tgwebdav:meta=<msgID>" into the channel description (preserving any other text)
+// UpdateChannelMetaHint writes "tgfs:meta=<msgID>" into the channel description (preserving any other text)
 // and pins the metadata message.
 func (s *Store) UpdateChannelMetaHint(ctx context.Context, msgID int) error {
 	if err := s.PinMessage(ctx, msgID); err != nil {
@@ -1097,7 +1097,7 @@ func (s *Store) UpdateChannelMetaHint(ctx context.Context, msgID int) error {
 	if err != nil {
 		return err
 	}
-	marker := fmt.Sprintf("tgwebdav:meta=%d", msgID)
+	marker := fmt.Sprintf("tgfs:meta=%d", msgID)
 	var newAbout string
 	if metaHintRe.MatchString(about) {
 		newAbout = metaHintRe.ReplaceAllString(about, marker)

@@ -18,7 +18,7 @@ import (
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
-	"tgwebdav/internal/vfs"
+	"tgfs/internal/vfs"
 )
 
 // Server exposes vfs.FS over SFTP using pure-Go SSH (no CGO required).
@@ -54,7 +54,7 @@ func loadOrCreateHostKey(dataDir string) (ssh.Signer, error) {
 	if err != nil {
 		return nil, err
 	}
-	pemBlock, err := ssh.MarshalPrivateKey(priv, "tgwebdav sftp host key")
+	pemBlock, err := ssh.MarshalPrivateKey(priv, "tgfs sftp host key")
 	if err != nil {
 		return nil, err
 	}

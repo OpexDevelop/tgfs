@@ -17,12 +17,20 @@ import (
 	"strings"
 	"time"
 
-	"tgwebdav/internal/tgstore"
+	bolt "go.etcd.io/bbolt"
+
+	"tgfs/internal/tgstore"
 )
 
 // SpoolDir returns the absolute path to the local disk spool directory for pending batched files.
 func (f *FS) SpoolDir() string {
 	return f.spoolDir
+}
+
+// Close stops background spool workers cleanly (call on server shutdown after FlushActiveBatch).
+func (f *FS) Close() {
+	f.stopSpool()
+	f.closeDB()
 }
 
 func (f *FS) initSpool() {
@@ -41,7 +49,7 @@ func (f *FS) initSpool() {
 	if err := os.MkdirAll(f.spoolDir, 0o700); err != nil {
 		log.Printf("[spool] warning: failed to create spool dir %s: %v", f.spoolDir, err)
 	}
-	// Clean stale .tmp files left by interrupted uploads before 201 OK.
+	// Clean stale .tmp files left by interrupted uploads before 201 OK or interrupted pack builds.
 	if entries, err := os.ReadDir(f.spoolDir); err == nil {
 		for _, e := range entries {
 			if strings.HasSuffix(e.Name(), ".tmp") {
@@ -82,6 +90,42 @@ func (f *FS) countPendingSpoolFiles() (int, int64) {
 		walk(f.meta.Root)
 	}
 	return count, total
+}
+
+func collectSpoolFiles(n *Node, out *[]string) {
+	if !n.IsDir {
+		if n.SpoolFile != "" {
+			*out = append(*out, n.SpoolFile)
+		}
+		return
+	}
+	for _, ch := range n.Children {
+		collectSpoolFiles(ch, out)
+	}
+}
+
+func (f *FS) findNodeBySpoolFileLocked(spoolFile string) (*Node, bool) {
+	if spoolFile == "" || f.meta.Root == nil {
+		return nil, false
+	}
+	var found *Node
+	var walk func(n *Node)
+	walk = func(n *Node) {
+		if found != nil {
+			return
+		}
+		if !n.IsDir {
+			if n.SpoolFile == spoolFile {
+				found = n
+			}
+			return
+		}
+		for _, ch := range n.Children {
+			walk(ch)
+		}
+	}
+	walk(f.meta.Root)
+	return found, found != nil
 }
 
 func (f *FS) notifySpool() {
@@ -145,7 +189,7 @@ func (f *FS) spoolLoop() {
 		select {
 		case <-f.spoolStop:
 			stopTimer()
-			if err := f.flushSpoolOnce(); err != nil {
+			if err := f.flushSpoolAll(); err != nil {
 				log.Printf("[spool] pending files remain safely in %s (error on shutdown flush: %v)", f.spoolDir, err)
 			}
 			return
@@ -165,6 +209,9 @@ func (f *FS) spoolLoop() {
 					}
 				} else {
 					retryDelay = 5 * time.Second
+					if n, _ := f.countPendingSpoolFiles(); n > 0 {
+						resetTimer(idle)
+					}
 				}
 			} else if count > 0 {
 				resetTimer(idle)
@@ -242,8 +289,24 @@ func (f *FS) collectSpoolItems(maxBytes int64) []spoolItem {
 	return batch
 }
 
-// flushSpoolOnce packs pending spooled files into one Telegram message, commits metadata.json,
-// and only then deletes the temporary files from data/spool.
+// flushSpoolAll flushes all pending spooled files in batches without stopping spoolLoop.
+func (f *FS) flushSpoolAll() error {
+	if f.store == nil {
+		return nil
+	}
+	for {
+		n, _ := f.countPendingSpoolFiles()
+		if n == 0 {
+			return nil
+		}
+		if err := f.flushSpoolOnce(); err != nil {
+			return err
+		}
+	}
+}
+
+// flushSpoolOnce packs pending spooled files into one temporary pack file on disk (keeping RAM low),
+// uploads it to Telegram, commits metadata.json, and only then removes the temporary files from data/spool.
 func (f *FS) flushSpoolOnce() error {
 	if f.store == nil {
 		return nil
@@ -262,7 +325,6 @@ func (f *FS) flushSpoolOnce() error {
 
 	type preparedEntry struct {
 		item           spoolItem
-		encData        []byte
 		offset         int64
 		storedSize     int64
 		encrypted      bool
@@ -271,10 +333,19 @@ func (f *FS) flushSpoolOnce() error {
 		missing        bool
 	}
 
-	var buf bytes.Buffer
+	packTmp, err := os.CreateTemp(f.spoolDir, ".pack-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp pack in %s: %w", f.spoolDir, err)
+	}
+	packTmpPath := packTmp.Name()
+	defer func() {
+		_ = packTmp.Close()
+		_ = os.Remove(packTmpPath)
+	}()
+
 	var prepared []preparedEntry
 	var trailerEntries []BatchTrailerEntry
-	var removeFiles []string
+	var packOffset int64
 
 	for _, it := range items {
 		fullPath := filepath.Join(f.spoolDir, it.spoolFile)
@@ -299,19 +370,26 @@ func (f *FS) flushSpoolOnce() error {
 			}
 		}
 
-		stored := payload
+		offset := packOffset
+		var storedSize int64
 		encrypted := f.cipher != nil
 		if encrypted {
 			var encBuf bytes.Buffer
 			if _, _, err := f.cipher.EncryptStream(&encBuf, bytes.NewReader(payload)); err != nil {
 				return fmt.Errorf("encrypt spooled file %s: %w", it.path, err)
 			}
-			stored = encBuf.Bytes()
+			if _, err := packTmp.Write(encBuf.Bytes()); err != nil {
+				return fmt.Errorf("write temp pack %s: %w", packTmpPath, err)
+			}
+			storedSize = int64(encBuf.Len())
+		} else {
+			if _, err := packTmp.Write(payload); err != nil {
+				return fmt.Errorf("write temp pack %s: %w", packTmpPath, err)
+			}
+			storedSize = int64(len(payload))
 		}
+		packOffset += storedSize
 
-		offset := int64(buf.Len())
-		buf.Write(stored)
-		storedSize := int64(len(stored))
 		prepared = append(prepared, preparedEntry{
 			item:           it,
 			offset:         offset,
@@ -334,7 +412,6 @@ func (f *FS) flushSpoolOnce() error {
 	}
 
 	if len(trailerEntries) == 0 {
-		// Clean up stale node references if any files disappeared externally.
 		f.mu.Lock()
 		for _, pe := range prepared {
 			if pe.missing {
@@ -358,11 +435,16 @@ func (f *FS) flushSpoolOnce() error {
 	if err != nil {
 		return fmt.Errorf("encode spool batch trailer: %w", err)
 	}
-	buf.Write(trailerBytes)
+	if _, err := packTmp.Write(trailerBytes); err != nil {
+		return fmt.Errorf("write spool trailer to %s: %w", packTmpPath, err)
+	}
+	totalSize := packOffset + int64(len(trailerBytes))
+	if _, err := packTmp.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek temp pack %s: %w", packTmpPath, err)
+	}
 
 	packName := fmt.Sprintf("tgfs_b_%s.pack", randHex6())
-	totalSize := int64(buf.Len())
-	parts, _, err := f.store.UploadStream(context.Background(), bytes.NewReader(buf.Bytes()), totalSize, packName, "tgfs batch pack")
+	parts, _, err := f.store.UploadStream(context.Background(), packTmp, totalSize, packName, "tgfs batch pack")
 	if err != nil {
 		return fmt.Errorf("upload spool batch %s (%d files, %d bytes): %w", packName, len(trailerEntries), totalSize, err)
 	}
@@ -372,15 +454,22 @@ func (f *FS) flushSpoolOnce() error {
 	msgID := parts[0].MessageID
 	botID := parts[0].BotID
 
+	var removeFiles []string
 	f.mu.Lock()
 	liveCount := 0
 	deadFiles := 0
 	var deadBytes int64
+	var committedNodes []*Node
 	for _, pe := range prepared {
 		if pe.missing {
 			continue
 		}
-		if node, ok := f.lookupLocked(pe.item.path); ok && !node.IsDir && node.SpoolFile == pe.item.spoolFile {
+		// O(1) lookup via bbolt spool bucket (immune to rename or move-to-trash mid-upload).
+		node, ok := f.lookupSpoolNodeLocked(pe.item.spoolFile)
+		if !ok {
+			node, ok = f.findNodeBySpoolFileLocked(pe.item.spoolFile)
+		}
+		if ok && !node.IsDir && node.SpoolFile == pe.item.spoolFile {
 			node.SpoolFile = ""
 			node.Encrypted = pe.encrypted
 			node.Compressed = pe.compressed
@@ -392,6 +481,7 @@ func (f *FS) flushSpoolOnce() error {
 				Size:      pe.storedSize,
 				BotID:     botID,
 			}}
+			committedNodes = append(committedNodes, node)
 			liveCount++
 		} else {
 			deadFiles++
@@ -408,7 +498,22 @@ func (f *FS) flushSpoolOnce() error {
 			DeadFiles:  deadFiles,
 		}
 	}
-	saveErr := f.saveLocked(true)
+	saveErr := f.dbUpdateLocked(true, func(tx *bolt.Tx) error {
+		for _, fn := range removeFiles {
+			_ = f.deleteSpoolTx(tx, fn)
+		}
+		for _, n := range committedNodes {
+			if err := f.putNodeTx(tx, n); err != nil {
+				return err
+			}
+		}
+		if liveCount > 0 {
+			if err := f.putBatchTx(tx, msgID, f.meta.Batches[msgID]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	f.mu.Unlock()
 	if saveErr != nil {
 		return fmt.Errorf("save metadata after spool batch %s: %w", packName, saveErr)
@@ -524,10 +629,16 @@ func (w *spoolWriteFile) Close() error {
 	if w.fs.opts.DedupEnabled && sumHex != "" && w.written > 0 {
 		w.fs.mu.Lock()
 		if src := w.fs.findDedupSourceLocked(sumHex, w.written, w.fs.cipher != nil); src != nil {
-			if _, _, ok := w.fs.dedupCloneLocked(w.path, sumHex, w.written, w.fs.cipher != nil, src, now); ok {
+			if delIDs, compIDs, ok := w.fs.dedupCloneLocked(w.path, sumHex, w.written, w.fs.cipher != nil, src, now); ok {
 				err := w.fs.saveLocked(true)
 				w.fs.mu.Unlock()
 				_ = os.Remove(finalPath)
+				if len(delIDs) > 0 {
+					w.fs.safeDeleteMessages(context.Background(), delIDs)
+				}
+				if len(compIDs) > 0 {
+					w.fs.scheduleCompaction(compIDs)
+				}
 				return err
 			}
 		}
@@ -542,12 +653,21 @@ func (w *spoolWriteFile) Close() error {
 		return os.ErrNotExist
 	}
 	var oldSpool string
-	var oldParts []tgstore.UploadedPart
+	var trashed bool
 	if prev, exists := parent.Children[base]; exists && !prev.IsDir {
-		oldSpool = prev.SpoolFile
-		oldParts = prev.Parts
+		if w.fs.canTrashLocked(prev) {
+			trashed = true
+		} else {
+			oldSpool = prev.SpoolFile
+		}
 	}
-	parent.Children[base] = &Node{
+	oldParts := w.fs.overwriteTargetLocked(parent, base)
+	var oldNode *Node
+	if !trashed {
+		oldNode = parent.Children[base]
+	}
+	newNode := &Node{
+		ID:        w.fs.allocNodeIDLocked(),
 		Name:      base,
 		IsDir:     false,
 		Size:      w.written,
@@ -557,10 +677,39 @@ func (w *spoolWriteFile) Close() error {
 		ModTime:   now,
 		SpoolFile: w.finalName,
 	}
-	err := w.fs.saveLocked(false)
+	parent.Children[base] = newNode
+	parent.ModTime = now
 	var delIDs, compactIDs []int
+	if trashed {
+		delIDs, compactIDs = w.fs.sweepTrashLocked()
+	}
 	if len(oldParts) > 0 {
-		delIDs, compactIDs = w.fs.markPartsDeletedLocked(oldParts)
+		d, c := w.fs.markPartsDeletedLocked(oldParts)
+		delIDs = append(delIDs, d...)
+		compactIDs = append(compactIDs, c...)
+	}
+	var err error
+	if trashed {
+		err = w.fs.syncAllToBoltLocked(false)
+	} else {
+		err = w.fs.dbUpdateLocked(false, func(tx *bolt.Tx) error {
+			parentID := w.fs.ensureNodeIDLocked(parent)
+			if oldNode != nil {
+				if err := w.fs.deleteSubtreeTx(tx, parentID, oldNode); err != nil {
+					return err
+				}
+			}
+			if err := w.fs.putNodeTx(tx, newNode); err != nil {
+				return err
+			}
+			if err := w.fs.linkChildTx(tx, parentID, newNode.ID); err != nil {
+				return err
+			}
+			if err := w.fs.putSpoolTx(tx, w.finalName, newNode.ID); err != nil {
+				return err
+			}
+			return w.fs.putNodeTx(tx, parent)
+		})
 	}
 	w.fs.mu.Unlock()
 	if err != nil {
@@ -586,9 +735,9 @@ type spoolReadFile struct {
 	info fileInfo
 }
 
-func (r *spoolReadFile) Read(p []byte) (int, error)             { return r.f.Read(p) }
-func (r *spoolReadFile) Write([]byte) (int, error)              { return 0, os.ErrInvalid }
+func (r *spoolReadFile) Read(p []byte) (int, error)               { return r.f.Read(p) }
+func (r *spoolReadFile) Write([]byte) (int, error)                { return 0, os.ErrInvalid }
 func (r *spoolReadFile) Seek(off int64, whence int) (int64, error) { return r.f.Seek(off, whence) }
-func (r *spoolReadFile) Readdir(int) ([]os.FileInfo, error)     { return nil, os.ErrInvalid }
-func (r *spoolReadFile) Stat() (os.FileInfo, error)             { return r.info, nil }
-func (r *spoolReadFile) Close() error                           { return r.f.Close() }
+func (r *spoolReadFile) Readdir(int) ([]os.FileInfo, error)       { return nil, os.ErrInvalid }
+func (r *spoolReadFile) Stat() (os.FileInfo, error)               { return r.info, nil }
+func (r *spoolReadFile) Close() error                             { return r.f.Close() }

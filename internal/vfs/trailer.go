@@ -11,8 +11,8 @@ import (
 	"io"
 	"time"
 
-	tgcrypto "tgwebdav/internal/crypto"
-	"tgwebdav/internal/tgstore"
+	tgcrypto "tgfs/internal/crypto"
+	"tgfs/internal/tgstore"
 )
 
 const (

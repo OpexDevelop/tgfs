@@ -2,5 +2,5 @@ session.json
 metadata.json
 cache/
 *.exe
-tgwebdav
+tgfs
 .env

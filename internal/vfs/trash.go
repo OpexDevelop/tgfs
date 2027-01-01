@@ -3,12 +3,14 @@ package vfs
 import (
 	"context"
 	"log"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"tgwebdav/internal/tgstore"
+	"tgfs/internal/tgstore"
 )
 
 // trashSweepInterval is how often expired/oversized trash entries are purged.
@@ -49,8 +51,20 @@ func (f *FS) ensureDirLocked(clean string) *Node {
 // canTrashLocked reports whether a node about to be deleted/overwritten may go to the
 // recycle bin: the feature is on, the node is not already trashed and nothing inside it
 // is still waiting in an uncommitted batch.
+func hasPendingBatchNode(n *Node) bool {
+	if !n.IsDir {
+		return n.PendingBatchID != 0
+	}
+	for _, ch := range n.Children {
+		if hasPendingBatchNode(ch) {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *FS) canTrashLocked(n *Node) bool {
-	return f.opts.TrashEnabled && n != nil && n.TrashedAt == 0 && !hasPendingNode(n)
+	return f.opts.TrashEnabled && n != nil && n.TrashedAt == 0 && !hasPendingBatchNode(n)
 }
 
 // moveToTrashLocked places node into the recycle bin under a unique name. Pure metadata
@@ -131,6 +145,11 @@ func (f *FS) sweepTrashLocked() (deleteMsgIDs, compactBatchIDs []int) {
 		}
 		var parts []tgstore.UploadedPart
 		collectParts(e, &parts)
+		var spoolFiles []string
+		collectSpoolFiles(e, &spoolFiles)
+		for _, sf := range spoolFiles {
+			_ = os.Remove(filepath.Join(f.spoolDir, sf))
+		}
 		total -= nodeSize(e)
 		delete(td.Children, e.Name)
 		purged++

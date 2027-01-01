@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	tgcrypto "tgwebdav/internal/crypto"
+	tgcrypto "tgfs/internal/crypto"
 )
 
 func TestMaybeCompressZstdSmartSkipAndFallback(t *testing.T) {

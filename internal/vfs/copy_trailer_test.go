@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	tgcrypto "tgwebdav/internal/crypto"
-	"tgwebdav/internal/tgstore"
+	tgcrypto "tgfs/internal/crypto"
+	"tgfs/internal/tgstore"
 )
 
 func TestBatchTrailerEncodeDecodePlainAndEncrypted(t *testing.T) {

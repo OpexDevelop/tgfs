@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	tgcrypto "tgwebdav/internal/crypto"
-	"tgwebdav/internal/tgstore"
+	tgcrypto "tgfs/internal/crypto"
+	"tgfs/internal/tgstore"
 )
 
 func seedFileLocked(fs *FS, name string, msgID int, size int64) *Node {
@@ -205,15 +205,13 @@ func TestEncryptedLocalMetadataAndKeyWrap(t *testing.T) {
 	if err := fs.Mkdir(ctx, "/private-docs", 0o755); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "metadata.json"))
+	fs.Close()
+	raw, err := os.ReadFile(filepath.Join(dir, "metadata.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !tgcrypto.IsEncryptedHeader(raw) {
-		t.Fatalf("metadata.json must be encrypted on disk")
-	}
 	if bytes.Contains(raw, []byte("private-docs")) {
-		t.Fatalf("encrypted metadata must not leak names")
+		t.Fatalf("encrypted metadata.db must not leak names")
 	}
 
 	// Same key: reloads, keeps the same master key, and is still readable through the VFS.
@@ -228,6 +226,7 @@ func TestEncryptedLocalMetadataAndKeyWrap(t *testing.T) {
 		t.Fatalf("key wrap must be persisted and reused: %q vs %q", again.meta.KeyWrap, fs.meta.KeyWrap)
 	}
 
+	again.Close()
 	// Wrong key or no key at all: refuse to start instead of silently losing the index.
 	if _, err := New(nil, dir, Options{EncryptionKey: "wrong", EncryptLocalMetadata: true}); err == nil {
 		t.Fatalf("expected an error loading encrypted metadata with the wrong key")

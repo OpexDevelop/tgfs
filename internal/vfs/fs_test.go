@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	tgcrypto "tgwebdav/internal/crypto"
-	"tgwebdav/internal/tgstore"
+	tgcrypto "tgfs/internal/crypto"
+	"tgfs/internal/tgstore"
 )
 
 func TestVirtualFSFoldersRenameAndPersistence(t *testing.T) {
@@ -38,6 +38,7 @@ func TestVirtualFSFoldersRenameAndPersistence(t *testing.T) {
 	}
 
 	// Reload from disk and verify metadata persistence.
+	fs.Close()
 	fs2, err := New(nil, dir, Options{})
 	if err != nil {
 		t.Fatalf("reload New: %v", err)
@@ -86,6 +87,7 @@ func TestCrashRecoveryDropsOrphanNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	fs.mu.Unlock()
+	fs.Close()
 
 	fs2, err := New(nil, dir, Options{})
 	if err != nil {

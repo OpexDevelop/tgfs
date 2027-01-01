@@ -23,10 +23,11 @@ import (
 	"sync"
 	"time"
 
+	bolt "go.etcd.io/bbolt"
 	"golang.org/x/net/webdav"
 
-	tgcrypto "tgwebdav/internal/crypto"
-	"tgwebdav/internal/tgstore"
+	tgcrypto "tgfs/internal/crypto"
+	"tgfs/internal/tgstore"
 )
 
 type ctxKeyExpectedSize struct{}
@@ -120,6 +121,7 @@ type FSStats struct {
 
 // Node represents a virtual file or directory stored in metadata.json.
 type Node struct {
+	ID             uint64                 `json:"-"`
 	Name           string                 `json:"name"`
 	IsDir          bool                   `json:"is_dir"`
 	Size           int64                  `json:"size"`                      // Uncompressed plaintext size exposed to WebDAV/SFTP clients.
@@ -188,6 +190,9 @@ type FS struct {
 	mu       sync.RWMutex
 	meta            Metadata
 	metaPath        string
+	db              *bolt.DB
+	nextNodeID      uint64
+	nodesByID       map[uint64]*Node
 	vaultHeaderPath string
 	opts     Options
 	store    *tgstore.Store
@@ -278,7 +283,7 @@ func New(store *tgstore.Store, dataDir string, opts Options) (*FS, error) {
 	}
 
 	f := &FS{
-		metaPath:        filepath.Join(dataDir, "metadata.json"),
+		metaPath:        filepath.Join(dataDir, "metadata.db"),
 		vaultHeaderPath: filepath.Join(dataDir, "vault.header"),
 		opts:            opts,
 		store:           store,
@@ -486,69 +491,10 @@ func (f *FS) Stats() FSStats {
 }
 
 func (f *FS) load() error {
-	data, err := os.ReadFile(f.metaPath)
-	if os.IsNotExist(err) {
-		f.hadLocal = false
-		f.meta = Metadata{
-			Version:   2,
-			UpdatedAt: time.Now().UTC(),
-			Batches:   make(map[int]*BatchMeta),
-			Root: &Node{
-				Name:     "/",
-				IsDir:    true,
-				ModTime:  time.Now().UTC(),
-				Children: make(map[string]*Node),
-			},
-		}
-		return f.saveLocked(false)
-	}
-	if err != nil {
-		return fmt.Errorf("read metadata: %w", err)
-	}
-
-	// metadata.json may be stored encrypted on disk (encrypt_local_metadata).
-	if tgcrypto.IsEncryptedHeader(data) {
-		if f.cipher == nil {
-			return fmt.Errorf("metadata.json is encrypted; set encryption_key or encryption_key_file")
-		}
-		plain, derr := f.cipher.DecryptBytes(data)
-		if derr != nil {
-			return fmt.Errorf("decrypt metadata: %w", derr)
-		}
-		data = plain
-	}
-
-	f.hadLocal = true
-	var m Metadata
-	if err := json.Unmarshal(data, &m); err != nil {
-		return fmt.Errorf("parse metadata: %w", err)
-	}
-	if m.Root == nil {
-		m.Root = &Node{
-			Name:     "/",
-			IsDir:    true,
-			ModTime:  time.Now().UTC(),
-			Children: make(map[string]*Node),
-		}
-	}
-	if m.Batches == nil {
-		m.Batches = make(map[int]*BatchMeta)
-	}
-	ensureChildrenMaps(m.Root)
-
-	// Crash-safety: drop any dangling non-empty file nodes that had no committed Parts
-	// (e.g. if the process was killed before an active batch was flushed).
-	dropped := sanitizeOrphanNodes(m.Root, "/")
-	f.meta = m
-	f.seedStoreOwnersLocked()
-	if dropped > 0 {
-		log.Printf("[vfs] crash-recovery: removed %d uncommitted file node(s) without Telegram Parts", dropped)
-		return f.saveLocked(true)
-	}
-	return nil
+	return f.loadFromBolt()
 }
 
-func sanitizeOrphanNodes(n *Node, curPath string) int {
+func sanitizeOrphanNodes(n *Node, curPath, spoolDir string) int {
 	if !n.IsDir {
 		return 0
 	}
@@ -556,13 +502,18 @@ func sanitizeOrphanNodes(n *Node, curPath string) int {
 	for name, ch := range n.Children {
 		childPath := path.Join(curPath, name)
 		if !ch.IsDir && ch.Size > 0 && len(ch.Parts) == 0 {
+			if ch.SpoolFile != "" {
+				if _, err := os.Stat(filepath.Join(spoolDir, ch.SpoolFile)); err == nil {
+					continue
+				}
+			}
 			log.Printf("[vfs] crash-recovery: dropping uncommitted file %s (size=%d)", childPath, ch.Size)
 			delete(n.Children, name)
 			dropped++
 			continue
 		}
 		if ch.IsDir {
-			dropped += sanitizeOrphanNodes(ch, childPath)
+			dropped += sanitizeOrphanNodes(ch, childPath, spoolDir)
 		}
 	}
 	return dropped
@@ -630,7 +581,7 @@ func decodeMetadataSnapshot(raw []byte, ciph *tgcrypto.Cipher) (Metadata, error)
 var ErrMetaKeyMismatch = errors.New("channel metadata is encrypted with a different encryption key")
 
 // RestoreFromTG tries to restore metadata.json from the Telegram channel's description marker
-// (tgwebdav:meta=<msgID>) or pinned message when starting without a local database.
+// (tgfs:meta=<msgID>) or pinned message when starting without a local database.
 func (f *FS) RestoreFromTG(ctx context.Context) error {
 	if f.store == nil || f.hadLocal {
 		return nil
@@ -669,14 +620,14 @@ func (f *FS) RestoreFromTG(ctx context.Context) error {
 				log.Printf("[vfs] warning: metadata msg=%d is encrypted and cannot be opened: %v", msgID, jerr)
 				continue
 			}
-			log.Printf("[vfs] warning: msg=%d could not be decoded as tgwebdav metadata: %v", msgID, jerr)
+			log.Printf("[vfs] warning: msg=%d could not be decoded as tgfs metadata: %v", msgID, jerr)
 			continue
 		}
 		if m.Batches == nil {
 			m.Batches = make(map[int]*BatchMeta)
 		}
 		ensureChildrenMaps(m.Root)
-		sanitizeOrphanNodes(m.Root, "/")
+		sanitizeOrphanNodes(m.Root, "/", filepath.Join(filepath.Dir(f.metaPath), "spool"))
 		m.MetaMsgID = msgID
 		// Keep writing with the master key the snapshot was created with (when possible).
 		if f.cipher != nil && m.KeyWrap != "" {
@@ -729,7 +680,7 @@ func (f *FS) RecoverFromChannel(ctx context.Context, limit int) (int, error) {
 		}
 		tr, terr := ReadBatchTrailerFromStore(ctx, f.store, d.MsgID, d.Size, f.cipher)
 		if terr != nil {
-			continue // not a tgwebdav pack, or trailer unreadable
+			continue // not a tgfs pack, or trailer unreadable
 		}
 		if len(tr.Files) == 0 {
 			continue
@@ -756,7 +707,7 @@ func (f *FS) RecoverFromChannel(ctx context.Context, limit int) (int, error) {
 	}
 
 	if recoveredFiles == 0 {
-		return 0, fmt.Errorf("no recoverable tgwebdav packs found in the last %d channel messages", len(docs))
+		return 0, fmt.Errorf("no recoverable tgfs packs found in the last %d channel messages", len(docs))
 	}
 
 	// Back up any existing metadata before overwriting it.
@@ -858,41 +809,9 @@ func ensureChildrenMaps(n *Node) {
 	}
 }
 
-// saveLocked atomically writes and fsyncs metadata.json before rename for crash durability.
+// saveLocked persists the VFS metadata atomically into metadata.db (bbolt).
 func (f *FS) saveLocked(markDirty bool) error {
-	f.meta.UpdatedAt = time.Now().UTC()
-	if markDirty {
-		f.dirty = true
-	}
-	data, err := json.MarshalIndent(f.meta, "", "  ")
-	if err != nil {
-		return err
-	}
-	if f.cipher != nil && f.opts.EncryptLocalMetadata {
-		if data, err = f.cipher.EncryptSelfContainedBytes(data); err != nil {
-			return fmt.Errorf("encrypt metadata: %w", err)
-		}
-	}
-	tmp := f.metaPath + ".tmp"
-	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := file.Write(data); err != nil {
-		_ = file.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := file.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, f.metaPath)
+	return f.syncAllToBoltLocked(markDirty)
 }
 
 // BackupMetadataToTG uploads a gzipped (and encrypted when EncryptionKey is set) metadata snapshot
@@ -924,7 +843,7 @@ func (f *FS) BackupMetadataToTG(ctx context.Context, force bool) error {
 	if f.opts.EncryptionKey != "" {
 		fileName = "metadata.json.gz.enc"
 	}
-	caption := fmt.Sprintf("tgwebdav metadata (%s, prev=%d)", time.Now().UTC().Format(time.RFC3339), prevID)
+	caption := fmt.Sprintf("tgfs metadata (%s, prev=%d)", time.Now().UTC().Format(time.RFC3339), prevID)
 	msgID, err := f.store.UploadBytes(ctx, payload, fileName, caption)
 	if err != nil {
 		return err
@@ -946,7 +865,7 @@ func (f *FS) BackupMetadataToTG(ctx context.Context, force bool) error {
 		f.meta.MetaHistory = append([]int(nil), f.meta.MetaHistory[excess:]...)
 	}
 	f.dirty = false
-	_ = f.saveLocked(false)
+	_ = f.dbUpdateLocked(false, nil)
 	f.mu.Unlock()
 
 	if len(toDelete) > 0 {
@@ -1051,7 +970,7 @@ func collectParts(n *Node, out *[]tgstore.UploadedPart) {
 
 func hasPendingNode(n *Node) bool {
 	if !n.IsDir {
-		return n.PendingBatchID != 0
+		return n.PendingBatchID != 0 || n.SpoolFile != ""
 	}
 	for _, ch := range n.Children {
 		if hasPendingNode(ch) {
@@ -1540,8 +1459,7 @@ func (f *FS) FlushActiveBatch() error {
 		}
 	}
 	if f.opts.BatchMode == "spool" {
-		f.stopSpool()
-		if err := f.flushSpoolOnce(); err != nil && firstErr == nil {
+		if err := f.flushSpoolAll(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -1756,14 +1674,24 @@ func (f *FS) Mkdir(_ context.Context, name string, _ os.FileMode) error {
 		return os.ErrNotExist
 	}
 	now := time.Now().UTC()
-	parent.Children[base] = &Node{
+	child := &Node{
+		ID:       f.allocNodeIDLocked(),
 		Name:     base,
 		IsDir:    true,
 		ModTime:  now,
 		Children: make(map[string]*Node),
 	}
+	parent.Children[base] = child
 	parent.ModTime = now
-	return f.saveLocked(true)
+	return f.dbUpdateLocked(true, func(tx *bolt.Tx) error {
+		if err := f.putNodeTx(tx, child); err != nil {
+			return err
+		}
+		if err := f.linkChildTx(tx, f.ensureNodeIDLocked(parent), child.ID); err != nil {
+			return err
+		}
+		return f.putNodeTx(tx, parent)
+	})
 }
 
 // RemoveAll removes a file or directory tree, deletes standalone Telegram messages safely,
@@ -1830,6 +1758,8 @@ func (f *FS) RemoveAll(ctx context.Context, name string) error {
 
 	var parts []tgstore.UploadedPart
 	collectParts(node, &parts)
+	var spoolFiles []string
+	collectSpoolFiles(node, &spoolFiles)
 	if clean == f.trashPath() && f.opts.TrashEnabled {
 		// keep the folder, drop its contents
 		for name := range node.Children {
@@ -1846,6 +1776,9 @@ func (f *FS) RemoveAll(ctx context.Context, name string) error {
 	}
 	f.mu.Unlock()
 
+	for _, sf := range spoolFiles {
+		_ = os.Remove(filepath.Join(f.spoolDir, sf))
+	}
 	f.safeDeleteMessages(ctx, deleteIDs)
 	if len(compactIDs) > 0 {
 		f.scheduleCompaction(compactIDs)
@@ -1911,6 +1844,7 @@ func (f *FS) Rename(ctx context.Context, oldName, newName string) error {
 
 	// The node being overwritten goes to the trash (or, if that is impossible, its
 	// Telegram messages are released).
+	_, hadDest := newParent.Children[newBase]
 	var overwrittenParts []tgstore.UploadedPart
 	overwrittenParts = f.overwriteTargetLocked(newParent, newBase)
 
@@ -1934,7 +1868,36 @@ func (f *FS) Rename(ctx context.Context, oldName, newName string) error {
 	newParent.ModTime = now
 
 	deleteIDs, compactIDs := f.markPartsDeletedLocked(overwrittenParts)
-	err := f.saveLocked(true)
+	var err error
+	if !hadDest {
+		err = f.dbUpdateLocked(true, func(tx *bolt.Tx) error {
+			nodeID := f.ensureNodeIDLocked(node)
+			oldPID := f.ensureNodeIDLocked(oldParent)
+			newPID := f.ensureNodeIDLocked(newParent)
+			if oldPID != newPID {
+				if err := f.unlinkChildTx(tx, oldPID, nodeID); err != nil {
+					return err
+				}
+				if err := f.linkChildTx(tx, newPID, nodeID); err != nil {
+					return err
+				}
+			}
+			if err := f.putNodeTx(tx, node); err != nil {
+				return err
+			}
+			if err := f.putNodeTx(tx, oldParent); err != nil {
+				return err
+			}
+			if newPID != oldPID {
+				if err := f.putNodeTx(tx, newParent); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	} else {
+		err = f.saveLocked(true)
+	}
 	f.mu.Unlock()
 	if err != nil {
 		return err
@@ -1985,9 +1948,6 @@ func (f *FS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode)
 			// No strict size (SFTP without Content-Length): a client hint may still
 			// route small uploads through the batching path.
 			if hint := sizeHintFromCtx(ctx); hint > 0 && hint <= maxSmall {
-				if f.opts.BatchMode == "spool" {
-					return newSpoolWriteFile(ctx, f, clean)
-				}
 				if f.opts.BatchMode == "stream" {
 					expected = hint
 					w := newBatchWriteFile(ctx, f, clean, expected)

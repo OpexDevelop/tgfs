@@ -7,10 +7,10 @@ import (
 	"strconv"
 	"strings"
 
-	tgcrypto "tgwebdav/internal/crypto"
+	tgcrypto "tgfs/internal/crypto"
 )
 
-// Config holds runtime configuration for tgwebdav.
+// Config holds runtime configuration for tgfs.
 type Config struct {
 	APIID               int      `json:"api_id"`
 	APIHash             string   `json:"api_hash"`
@@ -69,7 +69,7 @@ func Default() Config {
 		ReadOnly:             false,
 		SyncMetaToTG:         true,
 		MetaSyncIntervalMin:  5,
-		BatchMode:            "spool",
+		BatchMode:            "",
 		BatchEnabled:         true,
 		BatchSyncCommit:      false,
 		BatchMaxFileMB:       16,
@@ -181,6 +181,21 @@ func (c *Config) ApplyEnv() {
 	}
 	if v := os.Getenv("BATCH_MODE"); v != "" {
 		c.BatchMode = strings.ToLower(strings.TrimSpace(v))
+	}
+	if v := os.Getenv("BATCH_IDLE_SEC"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			c.BatchIdleSec = n
+		}
+	}
+	if v := os.Getenv("BATCH_MAX_FILE_MB"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			c.BatchMaxFileMB = n
+		}
+	}
+	if v := os.Getenv("BATCH_MAX_SIZE_MB"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			c.BatchMaxSizeMB = n
+		}
 	}
 	if v := os.Getenv("BATCH_ENABLED"); v != "" {
 		c.BatchEnabled = strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
