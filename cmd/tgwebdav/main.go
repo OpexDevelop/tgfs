@@ -157,7 +157,8 @@ func main() {
 		EncryptionKey:        effectiveEncKey,
 		ReadOnly:             cfg.ReadOnly,
 		SyncMetaToTG:         cfg.SyncMetaToTG,
-		BatchEnabled:         cfg.BatchEnabled,
+		BatchMode:            cfg.EffectiveBatchMode(),
+		BatchEnabled:         cfg.EffectiveBatchMode() != "off",
 		BatchSyncCommit:      cfg.BatchSyncCommit,
 		BatchMaxFileMB:       cfg.BatchMaxFileMB,
 		BatchMaxSizeMB:       cfg.BatchMaxSizeMB,
@@ -312,13 +313,11 @@ func main() {
 			if cfg.WebDAVUser != "" || cfg.WebDAVPass != "" {
 				authStatus = "BasicAuth"
 			}
-			batchStatus := "off"
-			if cfg.BatchEnabled {
-				if cfg.BatchSyncCommit {
-					batchStatus = "on(sync)"
-				} else {
-					batchStatus = "on"
-				}
+			batchStatus := cfg.EffectiveBatchMode()
+			if batchStatus == "spool" {
+				batchStatus = fmt.Sprintf("spool(%s)", fs.SpoolDir())
+			} else if batchStatus == "stream" && cfg.BatchSyncCommit {
+				batchStatus = "stream(sync)"
 			}
 			dedupStatus := "off"
 			if cfg.DedupEnabled {

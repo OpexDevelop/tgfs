@@ -75,6 +75,10 @@ func NewHandler(fs webdav.FileSystem, user, pass string, health *HealthProvider)
 			handleServerCopy(w, r, copier)
 			return
 		}
+		readOnly := health != nil && health.FS != nil && health.FS.Stats().ReadOnly
+		if tryServeDirListing(w, r, fs, readOnly) {
+			return
+		}
 		if r.Method == http.MethodPut && r.ContentLength >= 0 {
 			r = r.WithContext(vfs.WithExpectedSize(r.Context(), r.ContentLength))
 		}

@@ -66,6 +66,8 @@ type Options struct {
 	EncryptionKey    string
 	ReadOnly         bool
 	SyncMetaToTG     bool
+	// BatchMode: "spool" (default, crash-safe disk buffer), "stream" (no disk), or "off" (1 file = 1 msg).
+	BatchMode        string
 	BatchEnabled     bool
 	BatchSyncCommit  bool
 	BatchMaxFileMB   int
@@ -128,7 +130,8 @@ type Node struct {
 	SHA256         string                 `json:"sha256,omitempty"`
 	ModTime        time.Time              `json:"mod_time"`
 	Parts          []tgstore.UploadedPart `json:"parts,omitempty"`
-	PendingBatchID int64                  `json:"-"` // Non-zero only while inside an uncommitted streaming batch.
+	PendingBatchID int64                  `json:"-"`                    // Non-zero only while inside an uncommitted streaming batch.
+	SpoolFile      string                 `json:"spool_file,omitempty"` // Filename inside data/spool/ while waiting to commit to Telegram.
 	// TrashedAt is set (unix seconds) while the node sits in the recycle bin.
 	TrashedAt int64            `json:"trashed_at,omitempty"`
 	Children  map[string]*Node `json:"children,omitempty"`
@@ -211,11 +214,13 @@ type FS struct {
 	gcQueued map[int]bool
 	gcQueue  chan int
 
-	// Tracks large stream uploads that already received 100% of bytes from the WebDAV client
-	// and are finishing their final Telegram sendMedia asynchronously so slow cellular links
-	// never trigger a client readTimeout at 100%.
-	pendingMu      sync.Mutex
-	pendingUploads map[string]chan struct{}
+	// Disk spool for crash-safe small-file batching (batch_mode="spool").
+	spoolDir      string
+	spoolNotify   chan struct{}
+	spoolStop     chan struct{}
+	spoolDone     chan struct{}
+	spoolStopOnce sync.Once
+	spoolFlushMu  sync.Mutex
 }
 
 // New creates or loads the virtual filesystem from dataDir/metadata.json.
@@ -223,6 +228,17 @@ func New(store *tgstore.Store, dataDir string, opts Options) (*FS, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
+	switch strings.ToLower(strings.TrimSpace(opts.BatchMode)) {
+	case "spool", "stream", "off":
+		opts.BatchMode = strings.ToLower(strings.TrimSpace(opts.BatchMode))
+	default:
+		if opts.BatchEnabled {
+			opts.BatchMode = "stream"
+		} else {
+			opts.BatchMode = "off"
+		}
+	}
+	opts.BatchEnabled = opts.BatchMode != "off"
 	if opts.BatchMaxFileMB <= 0 {
 		opts.BatchMaxFileMB = 16
 	}
@@ -272,7 +288,6 @@ func New(store *tgstore.Store, dataDir string, opts Options) (*FS, error) {
 		pendingDeletes:  make(map[int]bool),
 		gcQueued:        make(map[int]bool),
 		gcQueue:         make(chan int, 256),
-		pendingUploads:  make(map[string]chan struct{}),
 	}
 
 	// If vault.header exists locally, unlock the master key before loading metadata
@@ -320,6 +335,7 @@ func New(store *tgstore.Store, dataDir string, opts Options) (*FS, error) {
 		}
 		_ = f.writeVaultHeader(f.meta.KeyWrap)
 	}
+	f.initSpool()
 	return f, nil
 }
 
@@ -1523,56 +1539,13 @@ func (f *FS) FlushActiveBatch() error {
 			firstErr = err
 		}
 	}
-	f.waitAllPendingUploads()
+	if f.opts.BatchMode == "spool" {
+		f.stopSpool()
+		if err := f.flushSpoolOnce(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	return firstErr
-}
-
-func (f *FS) registerPendingUpload(cleanPath string) chan struct{} {
-	ch := make(chan struct{})
-	f.pendingMu.Lock()
-	f.pendingUploads[cleanPath] = ch
-	f.pendingMu.Unlock()
-	return ch
-}
-
-func (f *FS) finishPendingUpload(cleanPath string, ch chan struct{}) {
-	f.pendingMu.Lock()
-	if f.pendingUploads[cleanPath] == ch {
-		delete(f.pendingUploads, cleanPath)
-	}
-	f.pendingMu.Unlock()
-	close(ch)
-}
-
-func (f *FS) waitPendingUpload(ctx context.Context, cleanPath string) error {
-	f.pendingMu.Lock()
-	ch := f.pendingUploads[cleanPath]
-	f.pendingMu.Unlock()
-	if ch == nil {
-		return nil
-	}
-	select {
-	case <-ch:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (f *FS) waitAllPendingUploads() {
-	for {
-		f.pendingMu.Lock()
-		var ch chan struct{}
-		for _, c := range f.pendingUploads {
-			ch = c
-			break
-		}
-		f.pendingMu.Unlock()
-		if ch == nil {
-			return
-		}
-		<-ch
-	}
 }
 
 // flushBatch commits one open batch. It takes the batch's appMu (waiting for any
@@ -2012,13 +1985,21 @@ func (f *FS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode)
 			// No strict size (SFTP without Content-Length): a client hint may still
 			// route small uploads through the batching path.
 			if hint := sizeHintFromCtx(ctx); hint > 0 && hint <= maxSmall {
-				expected = hint
-				w := newBatchWriteFile(ctx, f, clean, expected)
-				w.sizeIsHint = true
-				return w, nil
+				if f.opts.BatchMode == "spool" {
+					return newSpoolWriteFile(ctx, f, clean)
+				}
+				if f.opts.BatchMode == "stream" {
+					expected = hint
+					w := newBatchWriteFile(ctx, f, clean, expected)
+					w.sizeIsHint = true
+					return w, nil
+				}
 			}
 		}
-		if f.opts.BatchEnabled && f.store != nil && expected > 0 && expected <= maxSmall {
+		if f.opts.BatchMode == "spool" && f.store != nil && expected > 0 && expected <= maxSmall {
+			return newSpoolWriteFile(ctx, f, clean)
+		}
+		if f.opts.BatchMode == "stream" && f.store != nil && expected > 0 && expected <= maxSmall {
 			return newBatchWriteFile(ctx, f, clean, expected), nil
 		}
 		return newStreamWriteFile(ctx, f, clean, expected), nil
@@ -2037,9 +2018,6 @@ func (f *FS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode)
 		if err := f.FlushActiveBatch(); err != nil {
 			return nil, err
 		}
-	}
-	if err := f.waitPendingUpload(ctx, clean); err != nil {
-		return nil, err
 	}
 
 	f.mu.RLock()
@@ -2061,6 +2039,16 @@ func (f *FS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode)
 		return &dirHandle{info: info, children: children}, nil
 	}
 
+	if node.SpoolFile != "" {
+		spoolPath := filepath.Join(f.spoolDir, node.SpoolFile)
+		info := nodeInfo(node)
+		f.mu.RUnlock()
+		fp, err := os.Open(spoolPath)
+		if err != nil {
+			return nil, fmt.Errorf("open spool file %s: %w", spoolPath, err)
+		}
+		return &spoolReadFile{f: fp, info: info}, nil
+	}
 	snap := *node
 	snap.Parts = append([]tgstore.UploadedPart(nil), node.Parts...)
 	f.mu.RUnlock()
@@ -2571,50 +2559,11 @@ func (w *streamWriteFile) Close() error {
 	_ = w.pw.Close()
 	sumHex := hex.EncodeToString(w.hasher.Sum(nil))
 
-	// Wait briefly for fast Telegram finalization; if slow cellular upload is still finishing
-	// the last chunks / sendMedia, hand off finalization to a background goroutine so mobile
-	// WebDAV clients receive 201 Created instead of timing out at 100%.
-	select {
-	case res := <-w.doneCh:
-		w.cancelUpload()
-		return w.commitUploadResult(res, sumHex)
-	case <-time.After(4 * time.Second):
-		ch := w.fs.registerPendingUpload(w.path)
-		// Place a placeholder node so PROPFIND sees the file immediately while finalization finishes.
-		w.fs.mu.Lock()
-		if parent, base, ok := w.fs.lookupParentLocked(w.path); ok {
-			if _, exists := parent.Children[base]; !exists {
-				parent.Children[base] = &Node{
-					Name:      base,
-					IsDir:     false,
-					Size:      w.written,
-					Encrypted: w.fs.cipher != nil,
-					SHA256:    sumHex,
-					ModTime:   time.Now().UTC(),
-				}
-			}
-		}
-		w.fs.mu.Unlock()
-		go func() {
-			defer w.fs.finishPendingUpload(w.path, ch)
-			defer w.cancelUpload()
-			res := <-w.doneCh
-			if err := w.commitUploadResult(res, sumHex); err != nil {
-				log.Printf("[stream] ERROR async finalize %s: %v", w.path, err)
-				// Remove uncommitted placeholder node on failure.
-				w.fs.mu.Lock()
-				if parent, base, ok := w.fs.lookupParentLocked(w.path); ok {
-					if n, exists := parent.Children[base]; exists && len(n.Parts) == 0 {
-						delete(parent.Children, base)
-					}
-				}
-				w.fs.mu.Unlock()
-				return
-			}
-			log.Printf("[stream] finalized %s (%d bytes)", w.path, w.written)
-		}()
-		return nil
-	}
+	// Wait synchronously until Telegram finishes sendMedia and metadata is committed
+	// so 201 Created guarantees the file is safely stored.
+	res := <-w.doneCh
+	w.cancelUpload()
+	return w.commitUploadResult(res, sumHex)
 }
 
 func (w *streamWriteFile) commitUploadResult(res uploadResult, sumHex string) error {

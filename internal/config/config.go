@@ -33,6 +33,8 @@ type Config struct {
 	ReadOnly            bool     `json:"read_only"`
 	SyncMetaToTG        bool     `json:"sync_meta_to_tg"`
 	MetaSyncIntervalMin int      `json:"meta_sync_interval_min"`
+	// BatchMode controls small-file uploads (<= batch_max_file_mb): "spool" (default, crash-safe disk buffer), "stream" (direct Telegram saveBigFilePart), or "off" (1 file = 1 message).
+	BatchMode           string   `json:"batch_mode,omitempty"`
 	BatchEnabled        bool     `json:"batch_enabled"`
 	BatchSyncCommit     bool     `json:"batch_sync_commit"`
 	BatchMaxFileMB      int      `json:"batch_max_file_mb"`
@@ -67,6 +69,7 @@ func Default() Config {
 		ReadOnly:             false,
 		SyncMetaToTG:         true,
 		MetaSyncIntervalMin:  5,
+		BatchMode:            "spool",
 		BatchEnabled:         true,
 		BatchSyncCommit:      false,
 		BatchMaxFileMB:       16,
@@ -175,6 +178,9 @@ func (c *Config) ApplyEnv() {
 	}
 	if v := os.Getenv("SYNC_META_TO_TG"); v != "" {
 		c.SyncMetaToTG = strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
+	}
+	if v := os.Getenv("BATCH_MODE"); v != "" {
+		c.BatchMode = strings.ToLower(strings.TrimSpace(v))
 	}
 	if v := os.Getenv("BATCH_ENABLED"); v != "" {
 		c.BatchEnabled = strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
@@ -370,4 +376,18 @@ func (c *Config) Validate() error {
 		c.SFTPPass = c.WebDAVPass
 	}
 	return nil
+}
+
+// EffectiveBatchMode returns normalized batching mode: "spool", "stream", or "off".
+func (c Config) EffectiveBatchMode() string {
+	m := strings.ToLower(strings.TrimSpace(c.BatchMode))
+	switch m {
+	case "spool", "stream", "off":
+		return m
+	default:
+		if !c.BatchEnabled {
+			return "off"
+		}
+		return "spool"
+	}
 }
