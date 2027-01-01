@@ -84,6 +84,8 @@ func TestFSChangePassphraseAndVaultHeader(t *testing.T) {
 		t.Fatalf("vault.header missing or empty: err=%v", err)
 	}
 
+	fs.Close()
+
 	// Opening with the OLD passphrase must fail.
 	if _, err := New(nil, dir, Options{
 		EncryptionKey:        "initial-pass",
@@ -102,6 +104,7 @@ func TestFSChangePassphraseAndVaultHeader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New with rotated passphrase: %v", err)
 	}
+	defer fs2.Close()
 	got, err := fs2.Cipher().DecryptBytes(encBlob)
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("decrypt old file with rotated FS failed: err=%v got=%q", err, got)
