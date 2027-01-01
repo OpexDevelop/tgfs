@@ -1,6 +1,10 @@
 session.json
+session_*.json
 metadata.json
+metadata.db
+spool/
 cache/
 *.exe
-tgfs
+/tgfs
+/tgfs-android-arm64
 .env
